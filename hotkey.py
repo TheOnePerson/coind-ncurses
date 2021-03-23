@@ -75,8 +75,9 @@ def key_a(state, window, rpc_queue):
 def key_e(state, window, rpc_queue):
     if state['mode'] == 'wallet':
         if 'wallet' in state:
-            state['wallet']['mode'] = 'backupwallet'
-            wallet.draw_window(state, window, rpc_queue)
+            if state['wallet']['mode'] == 'tx':
+                state['wallet']['mode'] = 'exporttx'
+                wallet.draw_window(state, window, rpc_queue)
 
     elif state['mode'] == 'console':
         state['console']['cbuffer'] = []
@@ -84,12 +85,13 @@ def key_e(state, window, rpc_queue):
         state['console']['offset'] = 0
         console.draw_window(state, window, rpc_queue)
 
-def key_o(state, window, rpc_queue):
+def key_l(state, window, rpc_queue):
     if state['mode'] == 'wallet':
         if 'wallet' in state:
-            if state['wallet']['mode'] == 'tx':
-                state['wallet']['mode'] = 'exporttx'
-                wallet.draw_window(state, window, rpc_queue)
+            state['wallet']['mode'] = 'backupwallet'
+            wallet.draw_window(state, window, rpc_queue)
+    elif state['mode'] == "block":
+        go_to_latest_block(state, window, rpc_queue)
 
 def key_p(state, window, rpc_queue):
     rpc_queue.put('getpeerinfo')
@@ -519,9 +521,6 @@ keymap = {
     ord('x'): key_x,
     ord('X'): key_x,
 
-    ord('o'): key_o,
-    ord('O'): key_o,
-
     ord('m'): key_m,
     ord('M'): key_m,
 
@@ -540,8 +539,8 @@ keymap = {
     ord('f'): key_f,
     ord('F'): key_f,
 
-    ord('l'): go_to_latest_block,
-    ord('L'): go_to_latest_block,
+    ord('l'): key_l,
+    ord('L'): key_l,
 
     ord('\t'): toggle_submode,
     9: toggle_submode,

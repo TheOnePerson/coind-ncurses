@@ -8,6 +8,8 @@ import getstr
 import footer
 import readhashmap
 import csv
+import os
+import inspect
 
 def draw_window(state, window, rpc_queue=None, do_clear = True):
 
@@ -53,9 +55,9 @@ def draw_window(state, window, rpc_queue=None, do_clear = True):
 				window.addstr(2, 1, fee_string, curses.A_BOLD + curses.A_REVERSE)
 
 		if state['wallet']['mode'] == 'tx':
-			g.addstr_rjust(window, 0, "(W: refresh, A: list addresses)", curses.A_BOLD, 1)
-			g.addstr_rjust(window, 1, "(X: set tx fee, R: new address)", curses.A_BOLD, 1)
-			g.addstr_rjust(window, 2, "(S: send " + unit + ", E: export wallet.dat)", curses.A_BOLD, 1)
+			g.addstr_rjust(window, 0, "(W: refresh, A: list addresses, R: new address)", curses.A_BOLD, 1)
+			g.addstr_rjust(window, 1, "(X: set tx fee, S: send " + unit + ")", curses.A_BOLD, 1)
+			g.addstr_rjust(window, 2, "(E: export all txs, L: export wallet.dat)", curses.A_BOLD, 1)
 			draw_transactions(state)
 		elif state['wallet']['mode'] == 'settxfee':
 			draw_fee_input_window(state, window, rpc_queue)
@@ -68,9 +70,9 @@ def draw_window(state, window, rpc_queue=None, do_clear = True):
 		elif state['wallet']['mode'] == 'exporttx':
 			draw_exporttx_window(state, window, rpc_queue)
 		else:
-			g.addstr_rjust(window, 0, "(A: refresh, W: list tx)", curses.A_BOLD, 1)
-			g.addstr_rjust(window, 1, "(X: set tx fee, R: new address)", curses.A_BOLD, 1)
-			g.addstr_rjust(window, 2, "(S: send " + unit + ", E: export wallet.dat)", curses.A_BOLD, 1)
+			g.addstr_rjust(window, 0, "(W: refresh, A: list addresses, R: new address)", curses.A_BOLD, 1)
+			g.addstr_rjust(window, 1, "(X: set tx fee, S: send " + unit + ")", curses.A_BOLD, 1)
+			g.addstr_rjust(window, 2, "(E: export all txs, L: export wallet.dat)", curses.A_BOLD, 1)
 			draw_addresses(state)
 
 	else:
@@ -247,7 +249,7 @@ def draw_new_address_update(state, window):
 
 	if 'newaddress' in state['wallet'] and 'y' in state['wallet']:
 		y = int(state['wallet']['y'])
-		this_y, this_x = window.getmaxyx()
+		this_y, _ = window.getmaxyx()
 		if y >= this_y:
 			y -= 1
 		window.addstr(y, 1, "Address successfully added: " + state['wallet']['newaddress'], color + curses.A_BOLD)
@@ -269,8 +271,9 @@ def draw_backup_wallet_window(state, window, rpc_queue):
 	
 	state['wallet']['y'] = UI._y + 1
 	if backup != "":
+		backup = backup.replace('~', os.path.expanduser('~'))
 		rpc_queue.put({'backupwallet': backup })
-		UI.addmessageline("Backing up wallet.dat...", color + curses.A_BOLD)
+		UI.addmessageline("Backing up wallet.dat to file '" + backup + "'...", color + curses.A_BOLD)
 	else:
 		UI.addmessageline("Invalid file or directory name. Aborting.", color + curses.A_BOLD)
 		state['wallet']['mode'] = 'tx'
@@ -294,9 +297,11 @@ def draw_exporttx_window(state, window, rpc_queue):
 			except ValueError:
 				backup = ""
 			if backup != '':
+				backup = backup.replace('~', os.path.expanduser('~'))
 				state['wallet']['y'] = UI._y + 1
 				UI.addmessageline("Saving " + str(len(state['wallet']['csv_data'])) + " tx...", color + curses.A_BOLD)
-				_csv = readhashmap.get('csv_export_de.tpl')	# template hard coded here!!!
+				_csv = readhashmap.get(os.path.dirname(os.path.abspath(inspect.getframeinfo(inspect.currentframe()).filename)) + \
+					os.path.sep + 'csv_export_de.tpl')	# template hard coded here!!!
 				try:
 					with open(backup, 'w') as f:
 						csv.register_dialect('coindDialect', quoting=csv.QUOTE_ALL, skipinitialspace=True)
@@ -311,7 +316,7 @@ def draw_exporttx_window(state, window, rpc_queue):
 			else:
 				UI.addmessageline("Invalid file or directory name. Aborting.", color + curses.A_BOLD)
 		else:
-			UI.addmessageline("There are transactions to save...", color + curses.A_BOLD)
+			UI.addmessageline("There are no transactions to save...", color + curses.A_BOLD)
 	else:
 		UI.addmessageline("No wallet data loaded yet...", color + curses.A_BOLD)
 		
@@ -456,7 +461,7 @@ def draw_transaction_update(state, window):
 	if 'newtransaction' in state:
 		if 'y' in state['wallet']:
 			y = int(state['wallet']['y'])
-			this_y, this_x = window.getmaxyx()
+			this_y, _ = window.getmaxyx()
 			if y >= this_y:
 				y -= 1
 			if 'result' in state['newtransaction']:
@@ -471,7 +476,7 @@ def check_address(address):
 	if g.coinmode == 'LTC':
 		# Addresses for litecoin:
 		return bool(len(address) >= 26 and len(address) <= 35 and ((not g.testnet and (address.startswith('L') or address.startswith('3') or address.startswith('M'))) or (g.testnet and (address.startswith('m') or address.startswith('n') or address.startswith('2')))))
-	elif g.coinmode == 'BCH':
+	elif g.coinmode == 'BCH' or g.coinmode == 'BCHA':
 		# Addresses for bitcoin cash:
 		return bool(len(address) >= 26 and len(address) <= 54 and ((not g.testnet and (address.startswith('1') or address.startswith('3') or address.startswith('q') or address.startswith('bitcoincash:q'))) or (g.testnet and (address.startswith('m') or address.startswith('n') or address.startswith('2') or address.startswith('bchtest:')))))
 	elif g.coinmode == 'BSV':

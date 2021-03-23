@@ -46,14 +46,13 @@ try:
     import urllib.parse as urlparse
 except ImportError:
     import urlparse
-import sys, os
 
 USER_AGENT = "AuthServiceProxy/0.1"
 
-HTTP_TIMEOUT = 45
+HTTP_TIMEOUT = 30
 
-logging.basicConfig(filename=os.path.abspath(os.path.dirname(sys.argv[0])) + '/authproxy.log',level=logging.ERROR)
-log = logging.getLogger("LitecoinRPC")
+logging.basicConfig(filename='authproxy.log',level=logging.ERROR)
+log = logging.getLogger("BitcoinRPC")
 
 class JSONRPCException(Exception):
     def __init__(self, rpc_error):
@@ -125,12 +124,8 @@ class AuthServiceProxy(object):
     def __call__(self, *args):
         AuthServiceProxy.__id_count += 1
 
-        try:
-            log.debug("-%s-> %s %s"%(AuthServiceProxy.__id_count, self.__service_name,
-                                 str(args)))
-        except:
-            pass
-
+        log.debug("-%s-> %s %s"%(AuthServiceProxy.__id_count, self.__service_name,
+                                 json.dumps(args, default=EncodeDecimal)))
         postdata = json.dumps({'version': '1.1',
                                'method': self.__service_name,
                                'params': args,
@@ -143,13 +138,17 @@ class AuthServiceProxy(object):
         self.__conn.sock.settimeout(self.__timeout)
 
         response = self._get_response()
-        if response.get('error') is not None:
-            raise JSONRPCException(response['error'])
+
+        """if 'error' in response:
+            if response['error'] is not None:
+                raise JSONRPCException(response['error'])
         elif 'result' not in response:
-            raise JSONRPCException({
-                'code': -343, 'message': 'missing JSON-RPC result'})
+            raise JSONRPCException({'code': -343, 'message': 'missing JSON-RPC result'})
         else:
             return response['result']
+        """
+        log.debug('authproxy is returning from __call__: ' + str(response['result']))
+        return response['result']
 
     def batch_(self, rpc_calls):
         """Batch RPC call.
