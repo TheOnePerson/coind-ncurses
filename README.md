@@ -8,7 +8,7 @@ For everyone who does not want to manage the BTC/BCH/BSV/BTG/LTC deamon (aka 'bi
 
 ## Dependencies
 
-* Developed with python 2.7, Bitcoin Core 0.9.4
+* Developed with python 2.7, tested with Bitcoin Core 0.16.3 and several others
 * jgarzik's python-bitcoinrpc library (https://github.com/jgarzik/python-bitcoinrpc)
 * (Windows only) Python ncurses library (http://www.lfd.uci.edu/~gohlke/pythonlibs/#curses)
 
