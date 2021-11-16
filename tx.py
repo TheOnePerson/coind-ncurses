@@ -75,10 +75,10 @@ def draw_inputs(state):
     window_width = state['x']
     win_inputs = curses.newwin(window_height, window_width, 3, 0)
     if state['tx']['mode'] == 'inputs':
-        win_inputs.addstr(0, 1, "inputs:", curses.A_BOLD + curses.color_pair(3))
+        win_inputs.addstr(0, 1, "inputs: [" + str(len(state['tx']['vin'])) + "]", curses.A_BOLD + curses.color_pair(3))
         g.addstr_rjust(win_inputs, 0, "(UP/DOWN: select, ENTER: view)", curses.A_BOLD + curses.color_pair(3), 1)
     else:
-        win_inputs.addstr(0, 1, "inputs:", curses.A_BOLD + curses.color_pair(5))
+        win_inputs.addstr(0, 1, "inputs: [" + str(len(state['tx']['vin'])) + "]", curses.A_BOLD + curses.color_pair(5))
         g.addstr_rjust(win_inputs, 0, "(TAB: switch to)", curses.A_BOLD + curses.color_pair(5), 1)
 
     # reset cursor if it's been resized off the bottom
@@ -97,7 +97,10 @@ def draw_inputs(state):
 
                     if 'value' in vout:
                         if vout['scriptPubKey']['type'] == "pubkeyhash":
-                            buffer_string = "% 14.8f" % vout['value'] + ": " + vout['scriptPubKey']['addresses'][0].ljust(34)
+                            if 'addresses' in vout['scriptPubKey']:
+                                buffer_string = "% 14.8f" % vout['value'] + ": " + vout['scriptPubKey']['addresses'][0].ljust(34)
+                            else:
+                                buffer_string = "% 14.8f" % vout['value'] + ": " + vout['scriptPubKey']['address'].ljust(34)
                         else:
                             if len(vout['scriptPubKey']['asm']) > window_width-37:
                                 buffer_string = "% 14.8f" % vout['value'] + ": ..." + vout['scriptPubKey']['asm'][-(window_width-40):]
@@ -143,10 +146,10 @@ def draw_outputs(state):
     window_height = (g.y - 4) / 2
     win_outputs = curses.newwin(window_height, g.x, 3 + window_height, 0)
     if state['tx']['mode'] == 'outputs':
-        win_outputs.addstr(0, 1, "outputs:", curses.A_BOLD + curses.color_pair(3))
+        win_outputs.addstr(0, 1, "outputs: [" + str(len(state['tx']['vout_string'])) + "]", curses.A_BOLD + curses.color_pair(3))
         g.addstr_rjust(win_outputs, 0, "(UP/DOWN: scroll)", curses.A_BOLD + curses.color_pair(3), 1)
     else:
-        win_outputs.addstr(0, 1, "outputs:", curses.A_BOLD + curses.color_pair(5))
+        win_outputs.addstr(0, 1, "outputs: [" + str(len(state['tx']['vout_string'])) + "]", curses.A_BOLD + curses.color_pair(5))
         g.addstr_rjust(win_outputs, 0, "(TAB: switch to)", curses.A_BOLD + curses.color_pair(5), 1)
 
     offset = state['tx']['out_offset']

@@ -410,7 +410,10 @@ def txid(s, state, window, rpc_queue):
         if 'value' in vout:
             buffer_string = "% 3d" % vout['n'] + "."
             if vout['scriptPubKey']['type'] == "pubkeyhash":
-                buffer_string += "% 14.8f" % vout['value'] + ": " + vout['scriptPubKey']['addresses'][0]
+                if 'addresses' in vout['scriptPubKey']:
+                    buffer_string += "% 14.8f" % vout['value'] + ": " + vout['scriptPubKey']['addresses'][0]
+                else:
+                    buffer_string += "% 14.8f" % vout['value'] + ": " + vout['scriptPubKey']['address']
             else:
                 buffer_string += "% 14.8f" % vout['value'] + ": " + vout['scriptPubKey']['asm']
 
