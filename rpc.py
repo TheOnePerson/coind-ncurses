@@ -1,10 +1,14 @@
 #!/usr/bin/env python
 from anycoinrpc.authproxy import AuthServiceProxy
 import global_mod as g
-import curses, time, decimal
-from multiprocessing import Queue
-from Queue import Empty
+import time, decimal
+#from multiprocessing import Queue
 import sys, os
+is_py2 = sys.version[0] == '2'
+if is_py2:
+    from Queue import Empty
+else:
+    from queue import Empty
 
 def log(logfile, loglevel, string):
     if loglevel > 0: # hardcoded loglevel here
@@ -309,58 +313,59 @@ def loop(interface_queue, rpc_queue, cfg):
             rpcrequest(rpchandle, 'getbalance', interface_queue, "*", 1, True)
             rpcrequest(rpchandle, 'getunconfirmedbalance', interface_queue)
 
-            blockcount = mininginfo['blocks']
-            if blockcount:
-                if (prev_blockcount != blockcount): # minimise RPC calls
-                    if prev_blockcount == 0:
-                        lastblocktime = {'lastblocktime': 0}
-                    else:
-                        lastblocktime = {'lastblocktime': time.time()}
-                    interface_queue.put(lastblocktime)
+            if not isinstance(mininginfo, bool):
+                blockcount = mininginfo['blocks']
+                if blockcount:
+                    if (prev_blockcount != blockcount): # minimise RPC calls
+                        if prev_blockcount == 0:
+                            lastblocktime = {'lastblocktime': 0}
+                        else:
+                            lastblocktime = {'lastblocktime': time.time()}
+                        interface_queue.put(lastblocktime)
 
-                    log('debug.log', 1, '=== NEW BLOCK ' + str(blockcount) + ' ===')
+                        log('debug.log', 1, '=== NEW BLOCK ' + str(blockcount) + ' ===')
 
-                    block = getblock(rpchandle, interface_queue, blockcount, False, True)
-                    if block:
-                        prev_blockcount = blockcount
+                        block = getblock(rpchandle, interface_queue, blockcount, False, True)
+                        if block:
+                            prev_blockcount = blockcount
+
+                            try:
+                                decoded_tx = rpcrequest(rpchandle, 'getrawtransaction', False,
+                                                        block['tx'][0], 1)
+
+                                coinbase_amount = 0
+                                for output in decoded_tx['vout']:
+                                    if 'value' in output:
+                                        coinbase_amount += output['value']
+
+                                interface_queue.put({"coinbase": coinbase_amount, "height": blockcount})
+                                
+                            except: pass 
 
                         try:
-                            decoded_tx = rpcrequest(rpchandle, 'getrawtransaction', False,
-                                                    block['tx'][0], 1)
+                            nethash144 = rpcrequest(rpchandle, 'getnetworkhashps', False, g.blocks_per_day)
+                            nethash2016 = rpcrequest(rpchandle, 'getnetworkhashps', False, 2016)
+                            interface_queue.put({'getnetworkhashps': {'blocks': g.blocks_per_day, 'value': nethash144}})
+                            interface_queue.put({'getnetworkhashps': {'blocks': 2016, 'value': nethash2016}})
+                        except: pass
 
-                            coinbase_amount = 0
-                            for output in decoded_tx['vout']:
-                                if 'value' in output:
-                                    coinbase_amount += output['value']
-
-                            interface_queue.put({"coinbase": coinbase_amount, "height": blockcount})
-                            
-                        except: pass 
-
-                    try:
-                        nethash144 = rpcrequest(rpchandle, 'getnetworkhashps', False, g.blocks_per_day)
-                        nethash2016 = rpcrequest(rpchandle, 'getnetworkhashps', False, 2016)
-                        interface_queue.put({'getnetworkhashps': {'blocks': g.blocks_per_day, 'value': nethash144}})
-                        interface_queue.put({'getnetworkhashps': {'blocks': 2016, 'value': nethash2016}})
-                    except: pass
-
-                    try:
-                        if g.estimatefee_mode == 0:
-                            estimatefee1 = rpcrequest(rpchandle, 'estimatesmartfee', False, 1)
-                            estimatefee5 = rpcrequest(rpchandle, 'estimatesmartfee', False, 5)
-                            estimatefee = [{'blocks': 1, 'value': estimatefee1['feerate']}, {'blocks': 5, 'value': estimatefee5['feerate']}]
-                        elif g.estimatefee_mode == 1:
-                            estimatefee1 = rpcrequest(rpchandle, 'estimatefee', False, 1)
-                            estimatefee5 = rpcrequest(rpchandle, 'estimatefee', False, 5)
-                            estimatefee = [{'blocks': 1, 'value': estimatefee1}, {'blocks': 5, 'value': estimatefee5}]
-                        elif g.estimatefee_mode == 2:
-                            estimatefee1 = rpcrequest(rpchandle, 'estimatefee', False)
-                            estimatefee = [{'blocks': 1, 'value': estimatefee1}]
-                        interface_queue.put({'estimatefee': estimatefee})
-                    except: 
-                        # try the different methods one after another
-                        if g.estimatefee_mode < 2: g.estimatefee_mode += 1
-                        prev_blockcount = blockcount - 1
+                        try:
+                            if g.estimatefee_mode == 0:
+                                estimatefee1 = rpcrequest(rpchandle, 'estimatesmartfee', False, 1)
+                                estimatefee5 = rpcrequest(rpchandle, 'estimatesmartfee', False, 5)
+                                estimatefee = [{'blocks': 1, 'value': estimatefee1['feerate']}, {'blocks': 5, 'value': estimatefee5['feerate']}]
+                            elif g.estimatefee_mode == 1:
+                                estimatefee1 = rpcrequest(rpchandle, 'estimatefee', False, 1)
+                                estimatefee5 = rpcrequest(rpchandle, 'estimatefee', False, 5)
+                                estimatefee = [{'blocks': 1, 'value': estimatefee1}, {'blocks': 5, 'value': estimatefee5}]
+                            elif g.estimatefee_mode == 2:
+                                estimatefee1 = rpcrequest(rpchandle, 'estimatefee', False)
+                                estimatefee = [{'blocks': 1, 'value': estimatefee1}]
+                            interface_queue.put({'estimatefee': estimatefee})
+                        except: 
+                            # try the different methods one after another
+                            if g.estimatefee_mode < 2: g.estimatefee_mode += 1
+                            prev_blockcount = blockcount - 1
 
             last_update = time.time()
 

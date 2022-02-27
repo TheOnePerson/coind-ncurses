@@ -1,7 +1,12 @@
 #!/usr/bin/env python
 import textwrap, time
-from multiprocessing import Queue
-from Queue import Empty
+#from multiprocessing import Queue
+import sys
+is_py2 = sys.version[0] == '2'
+if is_py2:
+    from Queue import Empty
+else:
+    from queue import Empty
 from unidecode import unidecode
 
 import global_mod as g
@@ -355,7 +360,10 @@ def listreceivedbyaddress(s, state, window, rpc_queue):
             state['wallet']['addresses_view_string'].append(output_string)
             state['wallet']['addresses_view_colorpair'].append(0)
 
-            output_string = " " + unidecode(entry['account'].ljust(36))
+            try:
+                output_string = " " + unidecode(entry['account'].ljust(36))
+            except KeyError:
+                output_string = " " + unidecode(entry['label'].ljust(36))
             state['wallet']['addresses_view_string'].append(output_string)
             state['wallet']['addresses_view_colorpair'].append(0)
 
