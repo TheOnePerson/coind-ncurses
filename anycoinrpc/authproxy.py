@@ -44,8 +44,10 @@ import json
 import logging
 try:
     import urllib.parse as urlparse
+    from urllib.parse import unquote
 except ImportError:
     import urlparse
+    from urllib import unquote
 
 USER_AGENT = "AuthServiceProxy/0.1"
 
@@ -89,7 +91,7 @@ class AuthServiceProxy(object):
             port = 80
         else:
             port = self.__url.port
-        (user, passwd) = (self.__url.username, self.__url.password)
+        (user, passwd) = (unquote(self.__url.username), unquote(self.__url.password))
         try:
             user = user.encode('utf8')
         except AttributeError:
@@ -113,6 +115,9 @@ class AuthServiceProxy(object):
             self.__conn = httplib.HTTPConnection(self.__url.hostname, port,
                                                  timeout=timeout)
 
+    def close(self):
+        self.__conn.close()
+
     def __getattr__(self, name):
         if name.startswith('__') and name.endswith('__'):
             # Python internal stuff
@@ -121,33 +126,32 @@ class AuthServiceProxy(object):
             name = "%s.%s" % (self.__service_name, name)
         return AuthServiceProxy(self.__service_url, name, self.__timeout, self.__conn)
 
-    def __call__(self, *args):
+    def __call__(self, *args, **kwargs):
+        if args and kwargs:
+            raise TypeError("Use either positional or named RPC parameters")
         AuthServiceProxy.__id_count += 1
 
-        log.debug("-%s-> %s %s"%(AuthServiceProxy.__id_count, self.__service_name,
-                                 json.dumps(args, default=EncodeDecimal)))
+        log.debug("-%s-> %s", AuthServiceProxy.__id_count, self.__service_name)
         postdata = json.dumps({'version': '1.1',
                                'method': self.__service_name,
-                               'params': args,
+                               'params': kwargs or args,
                                'id': AuthServiceProxy.__id_count}, default=EncodeDecimal)
-        self.__conn.request('POST', self.__url.path, postdata,
+        self.__conn.request('POST', self.__url.path or '/', postdata,
                             {'Host': self.__url.hostname,
                              'User-Agent': USER_AGENT,
                              'Authorization': self.__auth_header,
                              'Content-type': 'application/json'})
         self.__conn.sock.settimeout(self.__timeout)
 
-        response = self._get_response()
+        return self._result(self._get_response())
 
-        """if 'error' in response:
-            if response['error'] is not None:
-                raise JSONRPCException(response['error'])
-        elif 'result' not in response:
+    @staticmethod
+    def _result(response):
+        # A null result is valid for commands such as walletpassphrase and gettxout.
+        if response.get('error') is not None:
+            raise JSONRPCException(response['error'])
+        if 'result' not in response:
             raise JSONRPCException({'code': -343, 'message': 'missing JSON-RPC result'})
-        else:
-            return response['result']
-        """
-        log.debug('authproxy is returning from __call__: ' + str(response['result']))
         return response['result']
 
     def batch_(self, rpc_calls):
@@ -162,23 +166,12 @@ class AuthServiceProxy(object):
             batch_data.append({"jsonrpc":"2.0", "method":m, "params":rpc_call, "id":AuthServiceProxy.__id_count})
 
         postdata = json.dumps(batch_data, default=EncodeDecimal)
-        log.debug("--> "+postdata)
-        self.__conn.request('POST', self.__url.path, postdata,
+        self.__conn.request('POST', self.__url.path or '/', postdata,
                             {'Host': self.__url.hostname,
                              'User-Agent': USER_AGENT,
                              'Authorization': self.__auth_header,
                              'Content-type': 'application/json'})
-        results = []
-        responses = self._get_response()
-        for response in responses:
-            if response['error'] is not None:
-                raise JSONRPCException(response['error'])
-            elif 'result' not in response:
-                raise JSONRPCException({
-                    'code': -343, 'message': 'missing JSON-RPC result'})
-            else:
-                results.append(response['result'])
-        return results
+        return [self._result(response) for response in self._get_response()]
 
     def _get_response(self):
         http_response = self.__conn.getresponse()
@@ -187,9 +180,7 @@ class AuthServiceProxy(object):
                 'code': -342, 'message': 'missing HTTP response from server'})
 
         responsedata = http_response.read().decode('utf8')
+        if http_response.status in (401, 403):
+            raise JSONRPCException({'code': http_response.status, 'message': 'RPC access denied'})
         response = json.loads(responsedata, parse_float=decimal.Decimal)
-        if "error" in response and response["error"] is None:
-            log.debug("<-%s- %s"%(response["id"], json.dumps(response["result"], default=EncodeDecimal)))
-        else:
-            log.debug("<-- "+responsedata)
         return response

@@ -3,8 +3,19 @@ import global_mod as g
 import curses, time
 import sys
 
-def getstr(w, y, x, password_char = "", history = []):
-    window = curses.newwin(1, w, y, x)
+def getstr(w, y, x, password_char = "", history = None):
+    # Scroll long addresses and labels without shortening the submitted value.
+    width = min(w, g.x - x)
+    window = curses.newwin(1, width, y, x)
+    if history is None:
+        history = []
+
+    def redraw(value):
+        visible = value[-(width - 3):]
+        window.move(0, 2)
+        window.clrtoeol()
+        if visible:
+            window.addstr(password_char * len(visible) if password_char else visible)
 
     result = ""
     window.addstr("> ", curses.A_BOLD + curses.A_BLINK)
@@ -38,41 +49,27 @@ def getstr(w, y, x, password_char = "", history = []):
 
         elif character == curses.KEY_BACKSPACE or character == 127:
             if len(result):
-                window.move(0, len(result)+1)
-                window.delch()
                 result = result[:-1]
+                redraw(result)
                 continue
 
         elif character == curses.KEY_UP:
             if history_cursor > 0:
-                len_old = len(result)
                 history_cursor -= 1
                 result = history[history_cursor]
-                if len(result) < len_old:
-                    window.addstr(0, 2, (result).ljust(len_old))
-                else:
-                    window.addstr(0, 2, result)
-                window.move(0, len(result) + 2)
+                redraw(result)
                 continue
 
         elif character == curses.KEY_DOWN:
             if history_cursor + 1 < len(history):
-                len_old = len(result)
                 history_cursor += 1
                 result = history[history_cursor]
-                if len(result) < len_old:
-                    window.addstr(0, 2, (result).ljust(len_old))
-                else:
-                    window.addstr(0, 2, result)
-                window.move(0, len(result) + 2)
+                redraw(result)
                 continue
 
         elif (character < 256 and (len(chr(character).strip()) > 0 or character == 32) and len(result) < w-3): # ascii range TODO: unicode
                 result += chr(character)
-                if password_char =="":
-                    window.addstr(chr(character))
-                else:
-                    window.addstr(password_char)
+                redraw(result)
 
     window.addstr(0, 0, "> ", curses.A_BOLD + curses.color_pair(3))
     window.refresh()
@@ -152,7 +149,8 @@ class UserInput(object):
     
     def addmessageline(self, string, attribs=None, timetowait=-1, y=-1, x=1):
         y_here = self._y + 1 if y == -1 else y
-        self._window.addstr(y_here, x, string, curses.color_pair(1) + curses.A_BOLD if attribs == None else attribs)
+        y_here = min(y_here, g.y - 2)
+        self._window.addstr(y_here, x, string[:g.x - x - 1], curses.color_pair(1) + curses.A_BOLD if attribs == None else attribs)
         self._window.refresh()
         self.pause(timetowait)
         self._y = y_here + 1

@@ -29,7 +29,7 @@ def draw_window(state, old_window, rpc_queue=None):
 
     if sent_deltas:
         chart_height = window_height - 2
-        plot_height = chart_height / 2
+        plot_height = chart_height // 2
         chart_width = window_width - 11
 
         if len(sent_deltas) > chart_width:
@@ -54,11 +54,11 @@ def draw_window(state, old_window, rpc_queue=None):
             while index < len(sent_deltas):
                 if index < chart_width:
                     height = int(math.ceil((1.0 * plot_height * sent_deltas[index]) / max_total))
-                    for y in xrange(0, height):
+                    for y in range(0, height):
                         window.addch(plot_height-1-y, index+10, " ", color_sent + curses.A_REVERSE)
 
                     height = int(math.ceil((1.0 * plot_height * recv_deltas[index]) / max_total))
-                    for y in xrange(0, height):
+                    for y in range(0, height):
                         window.addch(plot_height+1+y, index+10, " ", color_recv + curses.A_REVERSE)
                 index += 1
 

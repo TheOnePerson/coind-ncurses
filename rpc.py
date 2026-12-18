@@ -1,377 +1,306 @@
 #!/usr/bin/env python
-from anycoinrpc.authproxy import AuthServiceProxy
-import global_mod as g
-import time, decimal
-#from multiprocessing import Queue
-import sys, os
-is_py2 = sys.version[0] == '2'
-if is_py2:
-    from Queue import Empty
-else:
+import decimal
+import socket
+import time
+
+try:
+    from http.client import HTTPException
     from queue import Empty
+    from urllib.parse import quote
+except ImportError:  # Python 2
+    from httplib import HTTPException
+    from Queue import Empty
+    from urllib import quote
 
-def log(logfile, loglevel, string):
-    if loglevel > 0: # hardcoded loglevel here
-        return False
-    from datetime import datetime
-    #now = datetime.utcnow()
-    now = datetime.now()
-    string_time = now.strftime('%Y-%m-%d %H:%M:%S.')
-    millisecond = now.microsecond / 1000
-    string_time += "%03d" % millisecond
+from anycoinrpc.authproxy import AuthServiceProxy, JSONRPCException
+import global_mod as g
 
-    with open(os.path.abspath(os.path.dirname(sys.argv[0])) + '/' + logfile, 'a') as f:
-        f.write(string_time + ' LL' + str(loglevel) + ' ' + string + '\n')
-    
-def stop(interface_queue, error_message):
-    interface_queue.put({'stop': error_message})
 
 def init(interface_queue, cfg):
+    rpcuser = cfg.get('rpcuser')
+    rpcpassword = cfg.get('rpcpassword')
+    if not rpcuser or not rpcpassword:
+        interface_queue.put({'stop': "Missing rpcuser or rpcpassword in configuration file"})
+        return None
+
+    g.testnet = cfg.get('testnet') == '1'
+    port = cfg.get('rpcport') or (g.rpc_port_test if g.testnet else g.rpc_port)
+    host = cfg.get('rpcip', cfg.get('rpcconnect', '127.0.0.1'))
+    protocol = 'https' if cfg.get('rpcssl') == '1' else 'http'
+    path = '/'
+    if cfg.get('rpcwallet') is not None:
+        path = '/wallet/' + quote(cfg['rpcwallet'], safe='')
+    url = '%s://%s:%s@%s:%s%s' % (protocol, quote(rpcuser, safe=''),
+                                   quote(rpcpassword, safe=''), host, port, path)
+    return AuthServiceProxy(url, None, 500)
+
+
+def getblock(rpchandle, interface_queue, block_to_get, queried=False, new=False):
+    if len(str(block_to_get)) < 9 and str(block_to_get).isdigit():
+        blockhash = rpchandle.getblockhash(int(block_to_get))
+    else:
+        blockhash = block_to_get
+    block = rpchandle.getblock(blockhash)
+    if queried:
+        block['queried'] = 1
+    if new:
+        block['new'] = True
+    interface_queue.put({'getblock': block})
+    return block
+
+
+def balances(rpc, core_version):
+    # getbalances.mine.trusted can include unconfirmed change. Keep minconf=1.
+    confirmed = rpc.getbalance('*', 1) if core_version >= 300000 else rpc.getbalance('*', 1, True)
+    if core_version >= 190000:
+        pending = rpc.getbalances()['mine']['untrusted_pending']
+    else:
+        pending = rpc.getunconfirmedbalance()
+    return {'getbalance': confirmed, 'getunconfirmedbalance': pending}
+
+
+def import_address(rpc, request, core_version):
+    address = request['address']
+    label = request['account']
+    info = rpc.getwalletinfo() if core_version >= 210000 else {}
+    if not info.get('descriptors') and core_version < 300000:
+        return rpc.importaddress(address, label, request['rescan'])
+    if info.get('private_keys_enabled'):
+        raise JSONRPCException({'code': -4, 'message': 'Address import requires a watch-only descriptor wallet'})
+
+    # Core supplies the canonical descriptor, including the required checksum.
+    desc = rpc.getdescriptorinfo('addr(%s)' % address)['descriptor']
+    result = rpc.importdescriptors([{'desc': desc, 'label': label,
+                                     'timestamp': 0 if request['rescan'] else 'now'}])[0]
+    if not result['success']:
+        raise JSONRPCException(result['error'])
+    return result
+
+
+def sendtoaddress(rpc, request):
+    if request.get('fee_rate'):
+        # The UI and estimatesmartfee use BTC/kvB, sendtoaddress uses sat/vB.
+        rate = decimal.Decimal(request['fee_rate']) * 100000
+        return rpc.sendtoaddress(address=request['address'], amount=request['amount'],
+                                 comment=request['comment'], comment_to=request['comment_to'],
+                                 fee_rate=format(rate, '.3f'))
+    return rpc.sendtoaddress(request['address'], request['amount'],
+                             request['comment'], request['comment_to'])
+
+
+def estimate_fees(rpc, core_version):
+    estimates = []
     try:
-        rpcuser = cfg.get('rpcuser')
-        rpcpassword = cfg.get('rpcpassword')
-        rpcip = cfg.get('rpcip', '127.0.0.1')
-
-        if cfg.get('testnet') == "1":
-            g.testnet = 1
-        else:
-            g.testnet = 0
-            
-        if cfg.get('rpcport'):
-            rpcport = cfg.get('rpcport')
-        elif g.testnet:
-            rpcport = str(g.rpc_port_test)
-        else:
-            rpcport = str(g.rpc_port)
-
-        if cfg.get('rpcssl') == "1":
-            protocol = "https"
-        else:
-            protocol = "http"
-
-        rpcurl = protocol + "://" + rpcuser + ":" + rpcpassword + "@" + rpcip + ":" + rpcport
-    except:
-        stop(interface_queue, "invalid configuration file or missing values")
-        return False
-
-    try:
-        rpchandle = AuthServiceProxy(rpcurl, None, 500)
-        log('debug.log', 2, 'rpchandle: ' + str(rpchandle))
-        return rpchandle
-    except:
-        return False
-
-def rpcrequest(rpchandle, request, interface_queue, *args):
-    #try:
-        log('debug.log', 2, 'rpcrequest: ' + request + ', args: ' + str(args))
-
-        request_time = time.time()
+        for target in (2, 5):
+            result = rpc.estimatesmartfee(target)
+            # Insufficient observations are a normal result, especially at startup.
+            if result and result.get('feerate'):
+                estimate = {'blocks': result.get('blocks', target), 'value': result['feerate']}
+                if estimate not in estimates:
+                    estimates.append(estimate)
+    except JSONRPCException as error:
+        if error.code != -32601 or core_version >= 160000:
+            return []
+        # Older daemons and some forks implement only estimatefee.
         try:
-            response = getattr(rpchandle, request)(*args)
-        except:
-            interface_queue.put({ 'stop': g.rpc_deamon + " server not reachable"})
-            return False
-        request_time_delta = time.time() - request_time
+            estimates = [{'blocks': n, 'value': rpc.estimatefee(n)} for n in (1, 5)]
+        except JSONRPCException:
+            try:
+                estimates = [{'blocks': 1, 'value': rpc.estimatefee()}]
+            except JSONRPCException:
+                return []
+    return [item for item in estimates if item['value'] and item['value'] > 0]
 
-        log('debug.log', 3, request + ' done in ' + "%.3f" % request_time_delta + 's')
-        log('debug.log', 2, request + ' response: ' + str(response))
-        if interface_queue:
-            interface_queue.put({request: response})
 
-        return response
-    #except:
-    #    log('debug.log', 2, request + ' failed')
-    #    return False
+def raw_transaction(rpc, txid, core_version, blockhash=None, verbose=False):
+    verbosity = 2 if verbose and core_version >= 250000 else 1
+    if blockhash and core_version >= 160000:
+        return rpc.getrawtransaction(txid, verbosity, blockhash)
+    return rpc.getrawtransaction(txid, verbosity)
 
-def getblock(rpchandle, interface_queue, block_to_get, queried = False, new = False):
-    try:
-        if (len(str(block_to_get)) < 9) and str(block_to_get).isdigit(): 
-            blockhash = rpcrequest(rpchandle, 'getblockhash', False, block_to_get)
-        elif len(block_to_get) == 64:
-            blockhash = block_to_get
 
-        block = rpcrequest(rpchandle, 'getblock', False, blockhash)
+def transaction(rpc, request, core_version):
+    verbose = request.get('verbose', False)
+    tx = raw_transaction(rpc, request['txid'], core_version, request.get('blockhash'), verbose)
+    if 'size' not in tx:
+        tx['size'] = len(tx['hex']) // 2
 
-        if queried:
-            block['queried'] = 1
+    if 'coinbase' in tx['vin'][0]:
+        tx['total_inputs'] = 'coinbase'
+    elif verbose:
+        previous = {}
+        for vin in tx['vin']:
+            if 'prevout' in vin:
+                vin['prev_tx'] = vin['prevout']
+                continue
+            txid = vin['txid']
+            try:
+                if txid not in previous:
+                    previous[txid] = rpc.getrawtransaction(txid, 1)
+                vin['prev_tx'] = previous[txid]['vout'][vin['vout']]
+            except JSONRPCException:
+                # A previous transaction may be unavailable without -txindex.
+                continue
+        if all('prev_tx' in vin for vin in tx['vin']):
+            tx['total_inputs'] = sum(vin['prev_tx']['value'] for vin in tx['vin'])
 
-        if new:
-            block['new'] = True
+    if verbose and tx.get('confirmations', 0) > 0:
+        for vout in tx['vout']:
+            if rpc.gettxout(tx['txid'], vout['n'], False) is None:
+                vout['spent'] = 'confirmed'
+            elif rpc.gettxout(tx['txid'], vout['n'], True) is None:
+                vout['spent'] = 'unconfirmed'
+            else:
+                vout['spent'] = False
+    tx['verbose'] = verbose
+    return tx
 
-        interface_queue.put({'getblock': block})
 
-        return block
+def update(rpc, interface_queue, core_version, previous_height, wallet_enabled):
+    for method in ('getnettotals', 'getconnectioncount'):
+        interface_queue.put({method: getattr(rpc, method)()})
+    mining = rpc.getmininginfo()
+    interface_queue.put({'getmininginfo': mining})
 
-    except:
-        return 0
-
-def sendtoaddress(rpchandle, interface_queue, s):
-    try:
-        txid = rpcrequest(rpchandle, 'sendtoaddress', False, s['address'], s['amount'], s['comment'], s['comment_to'])
-        interface_queue.put({'sendtoaddress': txid})
-        return txid
-
-    except:
-        return 0
-
-def loop(interface_queue, rpc_queue, cfg):
-    # TODO: add error checking for broken config, improve exceptions
-    rpchandle = init(interface_queue, cfg)
-    if not rpchandle: # TODO: this doesn't appear to trigger, investigate
-        stop(interface_queue, "failed to connect to " + g.rpc_deamon + " (handle not obtained)")
-        return True
-
-    update_interval = 2 # seconds
-
-    last_update = time.time() - update_interval
-    
-    info = rpcrequest(rpchandle, 'getnetworkinfo', interface_queue)
-    if not info:
-        stop(interface_queue, "failed to connect to " + g.rpc_deamon + " (getnetworkinfo failed)")
-        return True
-
-    log('debug.log', 1, 'CONNECTED')
-
-    prev_blockcount = 0
-    while True:
+    if wallet_enabled:
         try:
-            s = rpc_queue.get(True, 0.1)
-        except Empty:
-            s = {}
+            interface_queue.put(balances(rpc, core_version))
+        except JSONRPCException as error:
+            reasons = {-32601: 'wallet disabled', -18: 'wallet not loaded',
+                       -19: 'select a wallet with --wallet'}
+            interface_queue.put({'wallet_unavailable': reasons.get(error.code, str(error))})
 
-        if len(s):
-            log('debug.log', 1, 'interface request: ' + str(s))
-            request_time = time.time()
-
-        if 'stop' in s:
-            log('debug.log', 1, 'halting RPC thread on request by user')
-            break
-
-        elif 'consolecommand' in s:
-            arguments = s['consolecommand'].split()
-            command = arguments[0]
-            arguments = arguments[1:]
-
-            # TODO: figure out how to encode properly for submission; this is hacky.
-            index = 0
-            while index < len(arguments):
-                if arguments[index].isdigit():
-                    arguments[index] = int(arguments[index])
-                elif arguments[index] == "False":
-                    arguments[index] = False
-                elif arguments[index] == "false":
-                    arguments[index] = False
-                elif arguments[index] == "True":
-                    arguments[index] = True
-                elif arguments[index] == "true":
-                    arguments[index] = True
-                else:
-                    try:
-                        arguments[index] = decimal.Decimal(arguments[index])
-                    except:
-                        pass
-                index += 1
-
+    height = mining['blocks']
+    if height != previous_height:
+        interface_queue.put({'lastblocktime': 0 if previous_height is None else time.time()})
+        block = getblock(rpc, interface_queue, height, new=True)
+        if height > 0:
             try:
-                response = rpcrequest(rpchandle, command, False, *arguments)
-                interface_queue.put({'consolecommand': s['consolecommand'], 'consoleresponse': response})
-            except:
-                interface_queue.put({'consolecommand': s['consolecommand'], 'consoleresponse': "ERROR"})
+                coinbase = raw_transaction(rpc, block['tx'][0], core_version, block['hash'])
+                amount = sum(output['value'] for output in coinbase['vout'])
+                interface_queue.put({'coinbase': amount, 'height': height})
+            except JSONRPCException:
+                pass  # Some daemons need -txindex even for the coinbase.
+        for count in (g.blocks_per_day, 2016):
+            rate = rpc.getnetworkhashps(count)
+            interface_queue.put({'getnetworkhashps': {'blocks': count, 'value': rate}})
+        interface_queue.put({'estimatefee': estimate_fees(rpc, core_version)})
+    return height
 
-        elif 'getblockhash' in s:
-            getblock(rpchandle, interface_queue, s['getblockhash'], True)
 
-        elif 'getblock' in s:
-            getblock(rpchandle, interface_queue, s['getblock'], True)
-
-        elif 'settxfee' in s:
-            response = rpcrequest(rpchandle, 'settxfee', interface_queue, s['settxfee'])
-
-        elif 'backupwallet' in s:
-            response = rpcrequest(rpchandle, 'backupwallet', interface_queue, s['backupwallet'])
-
-        elif 'walletpassphrase' in s:
-            response = rpcrequest(rpchandle, 'walletpassphrase', interface_queue, s['walletpassphrase'], 60)
-
-        elif 'txid' in s:
+def console_command(rpc, command):
+    arguments = command.split()
+    method = arguments.pop(0)
+    for index, value in enumerate(arguments):
+        if value.isdigit():
+            arguments[index] = int(value)
+        elif value.lower() in ('true', 'false'):
+            arguments[index] = value.lower() == 'true'
+        else:
             try:
-                # put txid onto browse stack
-                if not 'notrack' in s:
-                    interface_queue.put({'put_txid': s['txid']})
-                # get actual data
-                tx = rpcrequest(rpchandle, 'getrawtransaction', False, s['txid'], 1)
-                tx['size'] = len(tx['hex'])/2
+                arguments[index] = decimal.Decimal(value)
+            except decimal.InvalidOperation:
+                pass
+    try:
+        return getattr(rpc, method)(*arguments)
+    except JSONRPCException as error:
+        return str(error)
 
-                if 'coinbase' in tx['vin'][0]: # should always be at least 1 vin
-                    tx['total_inputs'] = 'coinbase'
 
-                if 'verbose' in s:
-                    tx['total_inputs'] = 0
-                    prev_tx = {}
-                    for vin in tx['vin']:
-                        if 'txid' in vin:
-                            try:
-                                txid = vin['txid']
-                                if txid not in prev_tx:
-                                    prev_tx[txid] = rpcrequest(rpchandle, 'getrawtransaction', False,
-                                                               txid, 1)
+def handle_request(rpc, interface_queue, s, core_version, blockcount):
+    if not isinstance(s, dict):
+        s = {s: True}
+    if 'consolecommand' in s:
+        command = s['consolecommand']
+        interface_queue.put({'consolecommand': command, 'consoleresponse': console_command(rpc, command)})
+    elif 'getblockhash' in s or 'getblock' in s:
+        getblock(rpc, interface_queue, s.get('getblockhash', s.get('getblock')), queried=True)
+    elif 'txid' in s:
+        if 'notrack' not in s:
+            interface_queue.put({'put_txid': s['txid'], 'blockhash': s.get('blockhash')})
+        try:
+            tx = transaction(rpc, s, core_version)
+        except JSONRPCException:
+            tx = {'txid': s['txid'], 'size': -1}
+        interface_queue.put(tx)
+    elif 'listsinceblock' in s:
+        args = () if core_version >= 300000 else ('', 1, True)
+        interface_queue.put({'listsinceblock': rpc.listsinceblock(*args)})
+    elif 'listreceivedbyaddress' in s:
+        args = (0, True) if core_version >= 300000 else (0, True, True)
+        interface_queue.put({'listreceivedbyaddress': rpc.listreceivedbyaddress(*args)})
+    elif 'importaddress' in s:
+        result = import_address(rpc, s['importaddress'], core_version)
+        interface_queue.put({'importaddress': result})
+    elif 'wallet_toggle_tx' in s:
+        interface_queue.put(s)
+    elif 'sendtoaddress' in s:
+        if 'walletpassphrase' in s:
+            rpc.walletpassphrase(s['walletpassphrase'], 60)
+        try:
+            txid = sendtoaddress(rpc, s['sendtoaddress'])
+            interface_queue.put({'sendtoaddress': txid})
+        finally:
+            if 'walletpassphrase' in s:
+                rpc.walletlock()
+    elif 'findblockbytimestamp' in s:
+        block_to_try = 0
+        for _ in range(15):
+            block = getblock(rpc, interface_queue, block_to_try, queried=True)
+            delta = s['findblockbytimestamp'] - block['time']
+            if abs(delta) <= 3600:
+                break
+            next_height = max(0, min(blockcount, block_to_try + int(delta / 600)))
+            if next_height == block_to_try:
+                break
+            block_to_try = next_height
+    else:
+        for method in ('getpeerinfo', 'getwalletinfo', 'getrawmempool', 'getchaintips'):
+            if method in s:
+                interface_queue.put({method: getattr(rpc, method)()})
+                return
+        for method in ('settxfee', 'backupwallet', 'getnewaddress'):
+            if method in s:
+                interface_queue.put({method: getattr(rpc, method)(s[method])})
+                return
 
-                                vin['prev_tx'] = prev_tx[txid]['vout'][vin['vout']]
-                                if 'value' in vin['prev_tx']:
-                                    tx['total_inputs'] += vin['prev_tx']['value']
-                            except:
-                                pass
-                        elif 'coinbase' in vin:
-                            tx['total_inputs'] = 'coinbase'
-                    for vout in tx['vout']:
-                        try:
-                            utxo = rpcrequest(rpchandle, 'gettxout', False,
-                                                s['txid'], vout['n'], False)
-                            if utxo == None:
-                                vout['spent'] = 'confirmed'
-                            else:
-                                utxo = rpcrequest(rpchandle, 'gettxout', False,
-                                                    s['txid'], vout['n'], True)
-                                if utxo == None:
-                                    vout['spent'] = 'unconfirmed'
-                                else:
-                                    vout['spent'] = False
-                        except:
-                            pass
 
-            except: 
-                tx = {'txid': s['txid'], 'size': -1}
+def loop(interface_queue, rpc_queue, cfg, coinmode=None):
+    # Windows starts a fresh interpreter for the RPC process.
+    if coinmode is not None:
+        g.coinmode = coinmode
+        g.init_coinmode()
+    rpc = None
+    try:
+        rpc = init(interface_queue, cfg)
+        if rpc is None:
+            return
 
-            interface_queue.put(tx)
+        network = rpc.getnetworkinfo()
+        interface_queue.put({'getnetworkinfo': network})
+        core_version = network['version'] if g.coinmode == 'BTC' else 0
+        wallet_enabled = cfg.get('disablewallet') != '1'
+        if not wallet_enabled:
+            interface_queue.put({'wallet_unavailable': 'wallet disabled'})
 
-        elif 'getpeerinfo' in s:
-            rpcrequest(rpchandle, 'getpeerinfo', interface_queue)
-
-        elif 'getnewaddress' in s:
-            rpcrequest(rpchandle, 'getnewaddress', interface_queue, s['getnewaddress'])
-            
-        elif 'importaddress' in s:
-            rpcrequest(rpchandle, 'importaddress', interface_queue, s['importaddress']['address'], s['importaddress']['account'], bool(s['importaddress']['rescan']))
-            
-        elif 'getwalletinfo' in s:
-            rpcrequest(rpchandle, 'getwalletinfo', interface_queue)
-
-        elif 'getrawmempool' in s:
-            rpcrequest(rpchandle, 'getrawmempool', interface_queue)
-
-        elif 'listsinceblock' in s:
-            rpcrequest(rpchandle, 'listsinceblock', interface_queue, "", 1, True)
-
-        elif 'wallet_toggle_tx' in s:
-            interface_queue.put(s)
-
-        elif 'listreceivedbyaddress' in s:
-            rpcrequest(rpchandle, 'listreceivedbyaddress', interface_queue, 0, True, True)
-
-        elif 'getchaintips' in s:
-            rpcrequest(rpchandle, 'getchaintips', interface_queue)
-
-        elif 'findblockbytimestamp' in s:
-            request = s['findblockbytimestamp']
-
-            # initializing the while loop 
-            block_to_try = 0
-            delta = 10000 
-            iterations = 0
- 
-            while abs(delta) > 3600 and iterations < 15: # one day
-                block = getblock(rpchandle, interface_queue, block_to_try, True)
-                if not block:
-                    break
-
-                delta = request - block['time']
-                block_to_try += int(delta / 600) # guess 10 mins per block. seems to work on testnet anyway 
-
-                if (block_to_try < 0):
-                    block = getblock(rpchandle, interface_queue, 0, True)
-                    break # assume genesis has earliest timestamp
-
-                elif (block_to_try > blockcount):
-                    block = getblock(rpchandle, interface_queue, blockcount, True)
-                    break
-
-                iterations += 1
-
-        elif 'sendtoaddress' in s:
-            sendtoaddress(rpchandle, interface_queue, s['sendtoaddress'])
-
-        elif 'walletlock' in s:
-            rpcrequest(rpchandle, 'walletlock', interface_queue)
-
-        elif (time.time() - last_update) > update_interval:
-            update_time = time.time()
-            log('debug.log', 1, 'updating (' + "%.3f" % (time.time() - last_update) + 's since last)')
-
-            rpcrequest(rpchandle, 'getnettotals', interface_queue)
-            rpcrequest(rpchandle, 'getconnectioncount', interface_queue)
-            mininginfo = rpcrequest(rpchandle, 'getmininginfo', interface_queue)
-            rpcrequest(rpchandle, 'getbalance', interface_queue, "*", 1, True)
-            rpcrequest(rpchandle, 'getunconfirmedbalance', interface_queue)
-
-            if not isinstance(mininginfo, bool):
-                blockcount = mininginfo['blocks']
-                if blockcount:
-                    if (prev_blockcount != blockcount): # minimise RPC calls
-                        if prev_blockcount == 0:
-                            lastblocktime = {'lastblocktime': 0}
-                        else:
-                            lastblocktime = {'lastblocktime': time.time()}
-                        interface_queue.put(lastblocktime)
-
-                        log('debug.log', 1, '=== NEW BLOCK ' + str(blockcount) + ' ===')
-
-                        block = getblock(rpchandle, interface_queue, blockcount, False, True)
-                        if block:
-                            prev_blockcount = blockcount
-
-                            try:
-                                decoded_tx = rpcrequest(rpchandle, 'getrawtransaction', False,
-                                                        block['tx'][0], 1)
-
-                                coinbase_amount = 0
-                                for output in decoded_tx['vout']:
-                                    if 'value' in output:
-                                        coinbase_amount += output['value']
-
-                                interface_queue.put({"coinbase": coinbase_amount, "height": blockcount})
-                                
-                            except: pass 
-
-                        try:
-                            nethash144 = rpcrequest(rpchandle, 'getnetworkhashps', False, g.blocks_per_day)
-                            nethash2016 = rpcrequest(rpchandle, 'getnetworkhashps', False, 2016)
-                            interface_queue.put({'getnetworkhashps': {'blocks': g.blocks_per_day, 'value': nethash144}})
-                            interface_queue.put({'getnetworkhashps': {'blocks': 2016, 'value': nethash2016}})
-                        except: pass
-
-                        try:
-                            if g.estimatefee_mode == 0:
-                                estimatefee1 = rpcrequest(rpchandle, 'estimatesmartfee', False, 1)
-                                estimatefee5 = rpcrequest(rpchandle, 'estimatesmartfee', False, 5)
-                                estimatefee = [{'blocks': 1, 'value': estimatefee1['feerate']}, {'blocks': 5, 'value': estimatefee5['feerate']}]
-                            elif g.estimatefee_mode == 1:
-                                estimatefee1 = rpcrequest(rpchandle, 'estimatefee', False, 1)
-                                estimatefee5 = rpcrequest(rpchandle, 'estimatefee', False, 5)
-                                estimatefee = [{'blocks': 1, 'value': estimatefee1}, {'blocks': 5, 'value': estimatefee5}]
-                            elif g.estimatefee_mode == 2:
-                                estimatefee1 = rpcrequest(rpchandle, 'estimatefee', False)
-                                estimatefee = [{'blocks': 1, 'value': estimatefee1}]
-                            interface_queue.put({'estimatefee': estimatefee})
-                        except: 
-                            # try the different methods one after another
-                            if g.estimatefee_mode < 2: g.estimatefee_mode += 1
-                            prev_blockcount = blockcount - 1
-
-            last_update = time.time()
-
-            update_time_delta = last_update - update_time
-            log('debug.log', 1, 'update done in ' + "%.3f" % update_time_delta + 's')
-
-        if len(s):
-            request_time_delta = time.time() - request_time
-            log('debug.log', 1, 'interface request: done in ' + "%.3f" % request_time_delta + 's')
+        height = None
+        next_update = 0
+        while True:
+            if time.time() >= next_update:
+                height = update(rpc, interface_queue, core_version, height, wallet_enabled)
+                next_update = time.time() + 2
+            try:
+                request = rpc_queue.get(True, 0.1)
+            except Empty:
+                continue
+            if 'stop' in request:
+                return
+            try:
+                handle_request(rpc, interface_queue, request, core_version, height)
+            except JSONRPCException as error:
+                interface_queue.put({'rpc_error': str(error)})
+    except (JSONRPCException, socket.error, HTTPException, ValueError) as error:
+        interface_queue.put({'stop': '%s RPC: %s' % (g.rpc_deamon, error)})
+    finally:
+        if rpc is not None:
+            rpc.close()

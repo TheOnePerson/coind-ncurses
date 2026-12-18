@@ -40,6 +40,7 @@ if __name__ == '__main__':
     parser.add_argument("-m", "--mode",
                         help="coin mode, either BTC (default), BCH, BSV, BTG, or LTC",
                         default="BTC")
+    parser.add_argument("--wallet", help="name of the loaded wallet to use for RPC calls")
     args = parser.parse_args()
 
     # get coin mode
@@ -52,6 +53,8 @@ if __name__ == '__main__':
     # parse config file
     try:
         cfg = config.read_file(args.config)
+        if args.wallet is not None:
+            cfg['rpcwallet'] = args.wallet
     except IOError:
         cfg = {}
         s = {'stop': "configuration file [" + args.config + "] does not exist or could not be read"}
@@ -61,7 +64,7 @@ if __name__ == '__main__':
     signal.signal(signal.SIGINT, interrupt_signal)
 
     # start RPC thread
-    rpc_process = multiprocessing.Process(target=rpc.loop, args = (interface_queue, rpc_queue, cfg))
+    rpc_process = multiprocessing.Process(target=rpc.loop, args=(interface_queue, rpc_queue, cfg, g.coinmode))
     rpc_process.daemon = True
     rpc_process.start()
 

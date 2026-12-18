@@ -60,8 +60,8 @@ def key_right(state, window, rpc_queue):
 
 def key_w(state, window, rpc_queue):
     if g.wallet_support:
-        rpc_queue.put('listsinceblock')
         rpc_queue.put('getwalletinfo')
+        rpc_queue.put('listsinceblock')
         change_mode(state, window, 'wallet', rpc_queue)
 
 def key_a(state, window, rpc_queue):
@@ -137,18 +137,20 @@ def key_s(state, window, rpc_queue):
 def go_to_latest_block(state, window, rpc_queue):
     if state['mode'] == "block":
         if 'mininginfo' in state:
-            if state['mininginfo']['blocks'] not in state['blocks']:
+            if str(state['mininginfo']['blocks']) not in state['blocks']:
                 s = {'getblockhash': state['mininginfo']['blocks']}
                 rpc_queue.put(s)
                 footer.draw_window(state, rpc_queue)
             else:
                 state['blocks']['browse_height'] = state['mininginfo']['blocks']
+                state['blocks']['cursor'] = 0
+                state['blocks']['offset'] = 0
                 block.draw_window(state, window, rpc_queue)
 
 def scroll_down(state, window, rpc_queue):
     if state['mode'] == 'tx':
         if 'tx' in state:
-            window_height = (state['y'] - 4) / 2
+            window_height = (state['y'] - 4) // 2
             if state['tx']['cursor'] < (len(state['tx']['vin']) - 1) and state['tx']['mode'] == 'inputs':
                 state['tx']['cursor'] += 1
 
@@ -342,7 +344,7 @@ def scroll_down_page(state, window, rpc_queue):
 
     elif state['mode'] == "mempool":
         if 'mempool' in state:
-            if 'transactions' in state['mempool']:
+            if state['mempool'].get('transactions'):
                 txdata = state['mempool']['transactions']
                 window_height = g.viewport_height
                 if state['mempool']['cursor'] < (len(txdata) - window_height - 3):
@@ -376,7 +378,7 @@ def load_transaction(state, window, rpc_queue):
 
     elif state['mode'] == "mempool":
         if 'mempool' in state:
-            if 'transactions' in state['mempool']:
+            if state['mempool'].get('transactions'):
                 s = {'txid': state['mempool']['transactions'][ int(state['mempool']['cursor']) ]}
                 rpc_queue.put(s)
                 state['mode'] = 'tx'
@@ -388,15 +390,16 @@ def load_transaction(state, window, rpc_queue):
                 height = str(state['blocks']['browse_height'])
                 if height in state['blocks']:
                     blockdata = state['blocks'][height]
-                    s = {'txid': blockdata['tx'][ state['blocks']['cursor'] ]}
+                    s = {'txid': blockdata['tx'][state['blocks']['cursor']], 'blockhash': blockdata['hash']}
                     rpc_queue.put(s)
                     state['mode'] = 'tx'
                     change_mode(state, window, state['mode'], rpc_queue)
 
     elif state['mode'] == "wallet":
         if 'wallet' in state:
-            if 'transactions' in state['wallet']:
-                s = {'txid': state['wallet']['transactions'][ state['wallet']['cursor'] ]['txid']}
+            if state['wallet'].get('transactions') and state['wallet']['mode'] == 'tx':
+                entry = state['wallet']['transactions'][state['wallet']['cursor']]
+                s = {'txid': entry['txid'], 'blockhash': entry.get('blockhash')}
                 rpc_queue.put(s)
                 state['mode'] = 'tx'
                 change_mode(state, window, state['mode'], rpc_queue)
@@ -408,10 +411,8 @@ def toggle_verbose_mode(state, window, rpc_queue):
                 if state['tx']['loaded']:
                     state['tx']['loaded'] = 0
 
-                    if 'total_inputs' not in state['tx']:
-                        s = {'txid': state['tx']['txid'], 'verbose': 1, 'notrack':1}
-                    else:
-                        s = {'txid': state['tx']['txid'], 'notrack':1}
+                    s = {'txid': state['tx']['txid'], 'notrack': 1,
+                         'verbose': not state['tx']['verbose'], 'blockhash': state['tx'].get('blockhash')}
 
                     rpc_queue.put(s)
                     footer.draw_window(state, rpc_queue)
@@ -441,7 +442,7 @@ def block_seek_back_one(state, window, rpc_queue):
     elif state['mode'] == "tx":
         if 'txid_history' in state:
             if len(state['txid_history']) > 1:
-                s = {'txid': state['txid_history'][len(state['txid_history']) - 2]}
+                s = state['txid_history'][-2]
                 del state['txid_history'][len(state['txid_history']) - 1]
                 del state['txid_history'][len(state['txid_history']) - 1]
                 rpc_queue.put(s)
@@ -574,6 +575,8 @@ modemap = {
 
 def check(state, window, rpc_queue):
     key = window.getch()
+    if key >= 0 and state.pop('rpc_error', None):
+        footer.draw_window(state, rpc_queue)
 
     if key < 0 or state['mode'] == 'splash':
         pass

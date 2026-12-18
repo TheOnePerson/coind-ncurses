@@ -42,10 +42,13 @@ def resize(s, state, window, rpc_queue):
         forks.draw_window(state, window, rpc_queue)
 
 def getnetworkinfo(s, state, window, rpc_queue):
-    state['version'] = str(s['getnetworkinfo']['version'] / 1000000)
-    state['version'] += '.' + str((s['getnetworkinfo']['version'] % 1000000) / 10000)
-    state['version'] += '.' + str((s['getnetworkinfo']['version'] % 10000) / 100)
-    state['version'] += '.' + str((s['getnetworkinfo']['version'] % 100))
+    version = s['getnetworkinfo']['version']
+    if g.coinmode == 'BTC' and version >= 220000:
+        state['version'] = '%d.%d.%d' % (version // 10000, version // 100 % 100, version % 100)
+    else:
+        state['version'] = '%d.%d.%d.%d' % (version // 1000000, version // 10000 % 100,
+                                            version // 100 % 100, version % 100)
+    state['per_tx_fee'] = g.coinmode == 'BTC' and version >= 310000
 
     if state['mode'] == "splash":
         splash.draw_window(state, window, rpc_queue)
@@ -55,9 +58,31 @@ def getconnectioncount(s, state, window):
 
 def getbalance(s, state, window):
     state['balance'] = s['getbalance']
-
-def getunconfirmedbalance(s, state, window):
     state['unconfirmedbalance'] = s['getunconfirmedbalance']
+    state.pop('wallet_unavailable', None)
+    g.wallet_support = True
+    if 'wallet' not in g.modes:
+        g.modes.insert(1, 'wallet')
+
+def wallet_unavailable(s, state, window, rpc_queue):
+    g.wallet_support = False
+    if 'wallet' in g.modes:
+        g.modes.remove('wallet')
+    for key in ('balance', 'unconfirmedbalance', 'wallet', 'walletinfo', 'newtransaction', 'session_fee'):
+        state.pop(key, None)
+    state['wallet_unavailable'] = s['wallet_unavailable']
+    if state['mode'] == 'wallet':
+        state['mode'] = 'home'
+        monitor.draw_window(state, window, rpc_queue)
+
+def rpc_error(s, state, window, rpc_queue):
+    state['rpc_error'] = s['rpc_error']
+    if state['mode'] == 'wallet' and 'wallet' in state:
+        state.pop('newtransaction', None)
+        state['wallet']['mode'] = 'tx'
+    if state['mode'] == 'block':
+        state['blocks']['loaded'] = 1
+    resize(s, state, window, rpc_queue)
 
 def getblock(s, state, window, rpc_queue=None):
     height = s['getblock']['height']
@@ -78,7 +103,7 @@ def getblock(s, state, window, rpc_queue=None):
 def getrawmempool(s, state, window, rpc_queue = None):
     state['mempool'] = {}
     state['mempool']['transactions'] = s['getrawmempool']
-    state['mempool']['num_transactions'] = str(len(s['getrawmempool']))
+    state['mempool']['num_transactions'] = len(s['getrawmempool'])
 
     if state['mode'] == "mempool":
         state['mempool']['offset'] = 0
@@ -142,12 +167,6 @@ def getchaintips(s, state, window, rpc_queue):
 
 def getwalletinfo(s, state, window, rpc_queue):
     state['walletinfo'] = s['getwalletinfo']
-    if 'walletversion' in s['getwalletinfo']:
-        g.wallet_support = True
-    else:
-        g.wallet_support = False
-        if 'wallet' in g.modes:
-            g.modes.remove('wallet')
 
     if state['mode'] == "wallet":
         wallet.draw_window(state, window, rpc_queue)
@@ -159,15 +178,8 @@ def sendtoaddress(s, state, window, rpc_queue):
             wallet.draw_transaction_update(state, window)
             state['newtransaction'] = {}
             state['wallet']['mode'] = 'tx'
-            rpc_queue.put('walletlock')
             rpc_queue.put('listsinceblock')
             rpc_queue.put('getwalletinfo')
-
-def walletpassphrase(s, state, window, rpc_queue):
-    if 'newtransaction' in state:
-        if 'address' in state['newtransaction']:
-            s = {'sendtoaddress': {'address': state['newtransaction']['address'], 'amount': state['newtransaction']['amount'], 'comment': state['newtransaction']['comment'], 'comment_to': state['newtransaction']['comment_to']}}
-            rpc_queue.put(s)
 
 def settxfee(s, state, window, rpc_queue):
     state['wallet']['mode'] = 'tx'
@@ -184,6 +196,8 @@ def getnewaddress(s, state, window, rpc_queue):
             wallet.draw_window(state, window, rpc_queue)
 
 def importaddress(s, state, window, rpc_queue):
+    if s['importaddress'] and s['importaddress'].get('warnings'):
+        state['rpc_error'] = ' '.join(s['importaddress']['warnings'])
     if state['mode'] == "wallet":
         if 'wallet' in state:
             state['wallet']['mode'] = 'addresses'
@@ -202,6 +216,10 @@ def wallet_toggle_tx(s, state, window, rpc_queue):
         if state['wallet']['mode'] == 'tx':
             state['wallet']['verbose'] = 1 - state['wallet']['verbose']
             listsinceblock(s, state, window, rpc_queue, False)
+
+def watch_only(entry, state):
+    # Descriptor wallets have one key policy for the whole wallet.
+    return entry.get('involvesWatchonly') or state.get('walletinfo', {}).get('private_keys_enabled') is False
 
 
 def listsinceblock(s, state, window, rpc_queue, reload = True):
@@ -242,7 +260,7 @@ def listsinceblock(s, state, window, rpc_queue, reload = True):
                 csv['Label'] = entry['label']
             else:
                 csv['Label'] = u''
-            csv['Address'] = entry['address']
+            csv['Address'] = entry.get('address', '')
             csv['Amount'] = entry['amount']
             csv['ID'] = entry['txid']
             state['wallet']['csv_data'].append(csv)
@@ -279,18 +297,18 @@ def listsinceblock(s, state, window, rpc_queue, reload = True):
             else:
                 state['wallet']['view_colorpair'].append(1)
 
-            is_watchonly = True if 'involvesWatchonly' in entry else False
+            is_watchonly = watch_only(entry, state)
             color = 2 if is_watchonly else 0
             output_string = entry['txid'].rjust(74)
             state['wallet']['view_string'].append(output_string)
             state['wallet']['view_colorpair'].append(color)
 
-            if 'address' in entry: # TODO: more sanity checking here
-                output_string = indent + entry['category'].ljust(15) + entry['address'].ljust(34)
-            else:
-                output_string = indent + "unknown transaction type"
-            if is_watchonly:
-                output_string += "(watchonly)".rjust(15)
+            address = entry.get('address', '(no address)')
+            output_string = indent + entry['category'].ljust(15) + address.ljust(34)
+            if len(output_string) > g.x - 3:
+                output_string = entry['category'] + ' ' + address
+            if is_watchonly and len(output_string) + 12 <= g.x - 3:
+                output_string += " (watchonly)"
             state['wallet']['view_string'].append(output_string)
             state['wallet']['view_colorpair'].append(color)
 
@@ -346,11 +364,18 @@ def listreceivedbyaddress(s, state, window, rpc_queue):
                 color = 3
             else:
                 color = 0
-            if 'involvesWatchonly' in entry:
+            if watch_only(entry, state):
                 color = 2
-                output_string = entry['address'] + " (watchonly)" + str("% 17.8f " % amount + unit).rjust(27)
+            address = entry['address']
+            amount_text = "%.8f %s" % (amount, unit)
+            label = unidecode(entry.get('account', entry.get('label', '')))
+            if color == 2:
+                label = "(watchonly) " + label
+            if len(address) + len(amount_text) + 1 <= g.x - 3:
+                output_string = address + ' ' + amount_text.rjust(73 - len(address))
             else:
-                output_string = entry['address'] + str("% 17.8f " % amount + unit).rjust(39)
+                output_string = address
+                label = amount_text + ' ' + label
             state['wallet']['addresses_view_string'].append(output_string)
             state['wallet']['addresses_view_colorpair'].append(color)
             
@@ -360,11 +385,7 @@ def listreceivedbyaddress(s, state, window, rpc_queue):
             state['wallet']['addresses_view_string'].append(output_string)
             state['wallet']['addresses_view_colorpair'].append(0)
 
-            try:
-                output_string = " " + unidecode(entry['account'].ljust(36))
-            except KeyError:
-                output_string = " " + unidecode(entry['label'].ljust(36))
-            state['wallet']['addresses_view_string'].append(output_string)
+            state['wallet']['addresses_view_string'].append(" " + label)
             state['wallet']['addresses_view_colorpair'].append(0)
 
             state['wallet']['addresses_view_string'].append("")
@@ -382,7 +403,7 @@ def put_txid(s, state, window, rpc_queue):
     if len(state['txid_history']) >= 100:
         # only keep track of the last 100 txids
         del state['txid_history'][0]
-    state['txid_history'].append(s['put_txid'])
+    state['txid_history'].append({'txid': s['put_txid'], 'blockhash': s.get('blockhash')})
 
 def txid(s, state, window, rpc_queue):
     if s['size'] < 0:
@@ -402,6 +423,7 @@ def txid(s, state, window, rpc_queue):
         'loaded': 1,
         'mode': 'inputs',
         'size': s['size'],
+        'verbose': s.get('verbose', False),
     }
 
     for vin in s['vin']:
@@ -417,13 +439,7 @@ def txid(s, state, window, rpc_queue):
     for vout in s['vout']:
         if 'value' in vout:
             buffer_string = "% 3d" % vout['n'] + "."
-            if vout['scriptPubKey']['type'] == "pubkeyhash":
-                if 'addresses' in vout['scriptPubKey']:
-                    buffer_string += "% 14.8f" % vout['value'] + ": " + vout['scriptPubKey']['addresses'][0]
-                else:
-                    buffer_string += "% 14.8f" % vout['value'] + ": " + vout['scriptPubKey']['address']
-            else:
-                buffer_string += "% 14.8f" % vout['value'] + ": " + vout['scriptPubKey']['asm']
+            buffer_string += "% 14.8f" % vout['value'] + ": " + tx.output_destination(vout['scriptPubKey'])
 
             if 'confirmations' in s:
                 if 'spent' in vout:
@@ -443,8 +459,8 @@ def txid(s, state, window, rpc_queue):
     if 'confirmations' in s:
         state['tx']['confirmations'] = s['confirmations']
 
-    if 'time' in s:
-        state['tx']['time'] = s['time']
+    if 'blocktime' in s or 'time' in s:
+        state['tx']['time'] = s.get('blocktime', s.get('time'))
 
     if 'blockhash' in s:
         state['tx']['blockhash'] = s['blockhash']
@@ -473,7 +489,8 @@ def queue(state, window, interface_queue, rpc_queue=None):
         elif 'getnetworkinfo' in s: getnetworkinfo(s, state, window, rpc_queue)
         elif 'getconnectioncount' in s: getconnectioncount(s, state, window)
         elif 'getbalance' in s: getbalance(s, state, window)
-        elif 'getunconfirmedbalance' in s: getunconfirmedbalance(s, state, window)
+        elif 'wallet_unavailable' in s: wallet_unavailable(s, state, window, rpc_queue)
+        elif 'rpc_error' in s: rpc_error(s, state, window, rpc_queue)
         elif 'getblock' in s: getblock(s, state, window, rpc_queue)
         elif 'getrawmempool' in s: getrawmempool(s, state, window, rpc_queue)
         elif 'coinbase' in s: coinbase(s, state, window)
@@ -494,7 +511,6 @@ def queue(state, window, interface_queue, rpc_queue=None):
         elif 'txid' in s: txid(s, state, window, rpc_queue)
         elif 'put_txid' in s: put_txid(s, state, window, rpc_queue)
         elif 'sendtoaddress' in s: sendtoaddress(s, state, window, rpc_queue)
-        elif 'walletpassphrase' in s: walletpassphrase(s, state, window, rpc_queue)
         elif 'consolecommand' in s: consolecommand(s, state, window, rpc_queue)
         elif 'estimatefee' in s: estimatefee(s, state, window)
 

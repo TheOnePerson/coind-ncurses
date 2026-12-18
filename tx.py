@@ -5,6 +5,13 @@ import global_mod as g
 from getstr import UserInput
 import footer
 
+def output_destination(script):
+    if script.get('address'):
+        return script['address']
+    if script.get('addresses') and script.get('type') == 'pubkeyhash':
+        return script['addresses'][0]
+    return script.get('asm', script.get('hex', ''))
+
 def draw_window(state, window, rpc_queue):
     # TODO: add transaction locktime, add sequence to inputs
     window.clear()
@@ -71,7 +78,7 @@ def draw_window(state, window, rpc_queue):
     footer.draw_window(state, rpc_queue)
 
 def draw_inputs(state):
-    window_height = (state['y'] - 4) / 2
+    window_height = (state['y'] - 4) // 2
     window_width = state['x']
     win_inputs = curses.newwin(window_height, window_width, 3, 0)
     if state['tx']['mode'] == 'inputs':
@@ -87,7 +94,7 @@ def draw_inputs(state):
 
     offset = state['tx']['offset']
 
-    for index in xrange(offset, offset+window_height-1):
+    for index in range(offset, offset+window_height-1):
         if index < len(state['tx']['vin']):
             if 'txid' in state['tx']['vin'][index]:
 
@@ -96,16 +103,10 @@ def draw_inputs(state):
                     vout = state['tx']['vin'][index]['prev_tx']
 
                     if 'value' in vout:
-                        if vout['scriptPubKey']['type'] == "pubkeyhash":
-                            if 'addresses' in vout['scriptPubKey']:
-                                buffer_string = "% 14.8f" % vout['value'] + ": " + vout['scriptPubKey']['addresses'][0].ljust(34)
-                            else:
-                                buffer_string = "% 14.8f" % vout['value'] + ": " + vout['scriptPubKey']['address'].ljust(34)
-                        else:
-                            if len(vout['scriptPubKey']['asm']) > window_width-37:
-                                buffer_string = "% 14.8f" % vout['value'] + ": ..." + vout['scriptPubKey']['asm'][-(window_width-40):]
-                            else:
-                                buffer_string = "% 14.8f" % vout['value'] + ": " + vout['scriptPubKey']['asm']
+                        destination = output_destination(vout['scriptPubKey'])
+                        if len(destination) > window_width - 37:
+                            destination = "..." + destination[-(window_width - 40):]
+                        buffer_string = "% 14.8f" % vout['value'] + ": " + destination.ljust(34)
 
                         length = len(buffer_string)
                         if length + 72 < window_width:
@@ -125,7 +126,7 @@ def draw_inputs(state):
 
             elif 'coinbase' in state['tx']['vin'][index]:
                 coinbase = "[coinbase] " + state['tx']['vin'][index]['coinbase']
-                coinbase_string = " [strings] " +  binascii.unhexlify(state['tx']['vin'][index]['coinbase'])
+                coinbase_string = " [strings] " + binascii.unhexlify(state['tx']['vin'][index]['coinbase']).decode('ascii', 'ignore')
 
                 # strip non-ASCII characters
                 coinbase_string = ''.join([x for x in coinbase_string if 31 < ord(x) < 127])
@@ -143,7 +144,7 @@ def draw_inputs(state):
     win_inputs.refresh()
 
 def draw_outputs(state):
-    window_height = (g.y - 4) / 2
+    window_height = (g.y - 4) // 2
     win_outputs = curses.newwin(window_height, g.x, 3 + window_height, 0)
     if state['tx']['mode'] == 'outputs':
         win_outputs.addstr(0, 1, "outputs: [" + str(len(state['tx']['vout_string'])) + "]", curses.A_BOLD + curses.color_pair(3))
@@ -154,7 +155,7 @@ def draw_outputs(state):
 
     offset = state['tx']['out_offset']
 
-    for index in xrange(offset, offset+window_height-1):
+    for index in range(offset, offset+window_height-1):
         if index < len(state['tx']['vout_string']):
             condition = (index == offset+window_height-2) and (index+1 < len(state['tx']['vout_string']))
             condition = condition or ( (index == offset) and (index > 0) )

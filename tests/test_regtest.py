@@ -1,0 +1,107 @@
+"""Set BITCOIND to a local bitcoind executable to run the isolated regtest."""
+import multiprocessing
+import os
+from pathlib import Path
+from queue import Queue
+import socket
+import subprocess
+import tempfile
+import time
+import unittest
+
+import rpc
+from anycoinrpc.authproxy import JSONRPCException
+
+
+@unittest.skipUnless(os.environ.get('BITCOIND'), 'set BITCOIND to run a local regtest')
+class Regtest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(prefix='coind-regtest-')
+        self.addCleanup(directory.cleanup)
+        with socket.socket() as sock:
+            sock.bind(('127.0.0.1', 0))
+            port = sock.getsockname()[1]
+        args = [os.environ['BITCOIND'], '-regtest', '-datadir=' + directory.name,
+                '-server=1', '-nosettings', '-rpcbind=127.0.0.1', '-rpcport=' + str(port),
+                '-listen=0', '-connect=0', '-dnsseed=0', '-discover=0', '-listenonion=0',
+                '-printtoconsole=0', '-fallbackfee=0.0002']
+        self.node = subprocess.Popen(args, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        self.addCleanup(self.stop_node)
+        cookie = Path(directory.name, 'regtest', '.cookie')
+        for _ in range(150):
+            if self.node.poll() is not None:
+                self.fail('Regtest node exited during startup')
+            try:
+                user, password = cookie.read_text().strip().split(':', 1)
+                self.cfg = dict(rpcuser=user, rpcpassword=password, rpcport=str(port))
+                self.client = rpc.init(None, self.cfg)
+                self.version = self.client.getnetworkinfo()['version']
+                self.assertEqual(self.client.getblockchaininfo()['chain'], 'regtest')
+                return
+            except (OSError, JSONRPCException):
+                time.sleep(0.1)
+        self.fail('Regtest node did not start')
+
+    def stop_node(self):
+        if self.node.poll() is None:
+            try:
+                self.client.stop()
+                self.client.close()
+            except (AttributeError, OSError, JSONRPCException):
+                self.node.terminate()
+            self.node.wait(timeout=45)
+
+    def test_wallet_and_block_explorer(self):
+        # Exercise the actual worker at height zero, before any wallet exists.
+        incoming, outgoing = multiprocessing.Queue(), multiprocessing.Queue()
+        incoming.put({'stop': True})
+        worker = multiprocessing.Process(target=rpc.loop, args=(outgoing, incoming, self.cfg, 'BTC'))
+        worker.start()
+        events = {}
+        try:
+            while 'estimatefee' not in events and 'stop' not in events:
+                events.update(outgoing.get(timeout=15))
+        finally:
+            worker.join(timeout=15)
+            if worker.is_alive():
+                worker.terminate()
+                worker.join()
+            incoming.close()
+            outgoing.close()
+        self.assertEqual(worker.exitcode, 0)
+        self.assertNotIn('stop', events)
+        self.assertIn('wallet_unavailable', events)
+        self.assertEqual(events['getblock']['height'], 0)
+
+        self.client.createwallet('sender', False, False, 'test-passphrase')
+        address = self.client.getnewaddress('mining', 'bech32m')
+        self.client.generatetoaddress(101, address)
+        self.assertEqual(rpc.balances(self.client, self.version)['getbalance'], 50)
+        self.client.createwallet('watch only', True, True)
+        sender = rpc.init(None, dict(self.cfg, rpcwallet='sender'))
+        watch = rpc.init(None, dict(self.cfg, rpcwallet='watch only'))
+        self.addCleanup(sender.close)
+        self.addCleanup(watch.close)
+        dest = sender.getnewaddress('recipient', 'bech32m')
+        rpc.import_address(watch, dict(address=dest, account='recipient', rescan=False), self.version)
+        self.assertEqual(watch.listreceivedbyaddress(0, True)[0]['label'], 'recipient')
+
+        payment = dict(address=dest, amount='1.00000000', comment='test', comment_to='')
+        if self.version >= 310000:
+            payment['fee_rate'] = '0.00002345'
+        else:
+            self.assertTrue(sender.settxfee('0.00002345'))
+        out = Queue()
+        rpc.handle_request(sender, out, {'walletpassphrase': 'test-passphrase',
+                                         'sendtoaddress': payment}, self.version, 101)
+        txid = out.get_nowait()['sendtoaddress']
+        self.assertEqual(sender.getwalletinfo()['unlocked_until'], 0)
+        self.assertIn(txid, sender.getrawmempool())
+        self.assertEqual(rpc.balances(watch, self.version)['getunconfirmedbalance'], 1)
+        blockhash = sender.generatetoaddress(1, address)[0]
+        self.assertEqual(rpc.balances(watch, self.version)['getbalance'], 1)
+        request = dict(txid=txid, blockhash=blockhash, verbose=True)
+        tx = rpc.transaction(sender, request, self.version)
+        self.assertEqual(tx['txid'], txid)
+        if self.version >= 250000:
+            self.assertEqual(tx['total_inputs'], 50)

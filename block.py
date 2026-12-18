@@ -53,7 +53,7 @@ def draw_transactions(state):
     height = str(state['blocks']['browse_height'])
     blockdata = state['blocks'][height]
     tx_count = len(blockdata['tx'])
-    bytes_per_tx = blockdata['size'] / tx_count
+    bytes_per_tx = blockdata['size'] // tx_count
 
     win_transactions.addstr(0, 1, "Transactions: " + "{: 4,d}".format(int(tx_count)) + " (" + str(bytes_per_tx) + " bytes/tx)", curses.A_BOLD + curses.color_pair(5))
     g.addstr_rjust(win_transactions, 0, "(UP/DOWN: scroll, ENTER: view)", curses.A_BOLD + curses.color_pair(5), 1)
@@ -63,7 +63,7 @@ def draw_transactions(state):
 
     offset = state['blocks']['offset']
 
-    for index in xrange(offset, offset+g.viewport_height-1):
+    for index in range(offset, offset+g.viewport_height-1):
         if index < len(blockdata['tx']):
             if index == state['blocks']['cursor']:
                 win_transactions.addstr(index+1-offset, 1, ">", curses.A_REVERSE + curses.A_BOLD)

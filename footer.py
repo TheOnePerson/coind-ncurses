@@ -11,6 +11,12 @@ def draw_window(state, rpc_queue = None, only_work_indicator = False):
         if state['testnet']:
             color = curses.color_pair(2)
 
+    if state.get('rpc_error'):
+        message = state['rpc_error'].replace('\n', ' ')
+        win_footer.addstr(0, 1, message[:g.x - 3], curses.A_BOLD + curses.color_pair(3))
+        win_footer.refresh()
+        return
+
     if not only_work_indicator:
         x = 1
         for mode_string in g.modes:

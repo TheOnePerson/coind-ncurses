@@ -2,7 +2,7 @@
 
 from curses import A_NORMAL
 
-version = "v0.0.33"
+version = "v0.0.34"
 modes = ['home', 'wallet', 'peers', 'mempool', 'block', 'tx', 'console', 'net', 'forks', 'quit']
 
 # the following line just declares the default coinmode. Will be overwritten by main.py if user has provided another value as argument
@@ -26,7 +26,6 @@ x = None
 y = None
 viewport_heigth = None
 wallet_support = True		# default, gets adjusted in process.py
-estimatefee_mode = 0		# default method of retrieving estimatefee values, gets adjusted in rpc.py
 
 def get_default_coinmode():
 	return 'BTC'

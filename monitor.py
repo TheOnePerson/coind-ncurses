@@ -14,8 +14,9 @@ def draw_window(state, old_window, rpc_queue, do_clear = True):
         old_window.refresh()
 
     # display load average
-    load_avg = os.getloadavg()
-    g.addstr_rjust(window, 1, "Load avg: " + "{:.2f}".format(load_avg[0]) + " / " + "{:.2f}".format(load_avg[1]) + " / " + "{:.2f}".format(load_avg[2]), curses.A_BOLD, 1)
+    if hasattr(os, 'getloadavg'):
+        load_avg = os.getloadavg()
+        g.addstr_rjust(window, 1, "Load avg: " + "{:.2f} / {:.2f} / {:.2f}".format(*load_avg), curses.A_BOLD, 1)
 
     # pad lines are optionial - depending on window size
     padline = [1, 1, 1, 1]
@@ -57,7 +58,8 @@ def draw_window(state, old_window, rpc_queue, do_clear = True):
                 balance_string += " (+" + "%0.8f" % state['unconfirmedbalance'] + " unconf)"
         g.addstr_ljust(window, 1, balance_string, curses.A_BOLD, 0, 10, 4)
     else:
-        g.addstr_ljust(window, 1, "- wallet disabled -", curses.A_BOLD, 0, 10, 4)
+        reason = state.get('wallet_unavailable', 'wallet disabled')
+        g.addstr_ljust(window, 1, ("- " + reason + " -")[:g.x // 2], curses.A_BOLD, 0, 10, 4)
         
     if 'mininginfo' in state:
         height = str(state['mininginfo']['blocks'])
@@ -179,22 +181,18 @@ def draw_window(state, old_window, rpc_queue, do_clear = True):
     if 'estimatefee' in state:
         string = "estimatefee:"
         for item in state['estimatefee']:
-            if item['value'] > 0:
-                string += " (" + str(item['blocks']) + ")" + "%4.2f" % (item['value']*1000) + " m" + unit
+            if item['value'] is not None:
+                if item['value'] > 0:
+                    string += " (" + str(item['blocks']) + ")" + "%4.2f" % (item['value']*1000) + " m" + unit
         if len(string) > 12:
             g.addstr_rjust(window, 11 + padline[0] + padline[1] + padline[2] + padline[3], string, curses.A_NORMAL, 1)
 
     if 'mininginfo' in state:
-        if 'errors' in state['mininginfo']:
-            errors = state['mininginfo']['errors']
-        else:
-            errors = state['mininginfo']['warnings']
-        if len(errors):
-            try:
-                y = this_y-1
-                window.addstr(y, 1, errors[:g.x - 1], curses.color_pair(5) + curses.A_BOLD + curses.A_REVERSE)
-            except:
-                pass
+        errors = state['mininginfo'].get('errors') or state['mininginfo'].get('warnings')
+        if isinstance(errors, list):
+            errors = ' | '.join(errors)
+        if errors:
+            window.addstr(this_y - 1, 1, errors[:g.x - 3], curses.color_pair(5) + curses.A_BOLD + curses.A_REVERSE)
 
     window.refresh()
     footer.draw_window(state, rpc_queue)
