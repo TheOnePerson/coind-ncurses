@@ -1,5 +1,6 @@
 #!/usr/bin/env python
 import decimal
+import json
 import socket
 import time
 
@@ -13,6 +14,7 @@ except ImportError:  # Python 2
     from urllib import quote
 
 from anycoinrpc.authproxy import AuthServiceProxy, JSONRPCException
+from console_commands import command_names, prepare_request, rpc_arguments
 import global_mod as g
 
 
@@ -188,31 +190,39 @@ def update(rpc, interface_queue, core_version, previous_height, wallet_enabled):
     return height
 
 
-def console_command(rpc, command):
-    arguments = command.split()
-    method = arguments.pop(0)
-    for index, value in enumerate(arguments):
-        if value.isdigit():
-            arguments[index] = int(value)
-        elif value.lower() in ('true', 'false'):
-            arguments[index] = value.lower() == 'true'
-        else:
-            try:
-                arguments[index] = decimal.Decimal(value)
-            except decimal.InvalidOperation:
-                pass
+def console_command(rpc, command, secrets=None):
+    if secrets is None:
+        request = prepare_request(command)
+        command = request['consolecommand']
+        secrets = request.get('console_secrets', {})
+    method, arguments = rpc_arguments(command, secrets)
     try:
-        return getattr(rpc, method)(*arguments)
+        result = getattr(rpc, method)(*arguments)
     except JSONRPCException as error:
+        if secrets:
+            return '%s: RPC error (details hidden for private input)' % error.code
         return str(error)
+    if secrets and result is not None:
+        # A daemon may echo an argument, including in a nested JSON result.
+        encoded = json.dumps(result, default=str)
+        if any(value and json.dumps(value)[1:-1] in encoded for value in secrets.values()):
+            return '[Response hidden because it contains private input]'
+    return result
 
 
 def handle_request(rpc, interface_queue, s, core_version, blockcount):
     if not isinstance(s, dict):
         s = {s: True}
     if 'consolecommand' in s:
-        command = s['consolecommand']
-        interface_queue.put({'consolecommand': command, 'consoleresponse': console_command(rpc, command)})
+        try:
+            if 'console_secrets' not in s:
+                s = prepare_request(s['consolecommand'])
+            command = s['consolecommand']
+            result = console_command(rpc, command, s.get('console_secrets', {}))
+        except ValueError:
+            interface_queue.put({'rpc_error': 'Invalid console command or argument.'})
+            return
+        interface_queue.put({'consolecommand': command, 'consoleresponse': result})
     elif 'getblockhash' in s or 'getblock' in s:
         getblock(rpc, interface_queue, s.get('getblockhash', s.get('getblock')), queried=True)
     elif 'txid' in s:
@@ -278,6 +288,13 @@ def loop(interface_queue, rpc_queue, cfg, coinmode=None):
 
         network = rpc.getnetworkinfo()
         interface_queue.put({'getnetworkinfo': network})
+        try:
+            names = command_names(rpc.help())
+            if names:
+                interface_queue.put({'console_commands': names})
+        except JSONRPCException:
+            # A restricted RPC account can still use the built-in completions.
+            pass
         core_version = network['version'] if g.coinmode == 'BTC' else 0
         wallet_enabled = cfg.get('disablewallet') != '1'
         if not wallet_enabled:
@@ -299,6 +316,9 @@ def loop(interface_queue, rpc_queue, cfg, coinmode=None):
                 handle_request(rpc, interface_queue, request, core_version, height)
             except JSONRPCException as error:
                 interface_queue.put({'rpc_error': str(error)})
+            finally:
+                # Do not keep passphrases alive while waiting for the next request.
+                del request
     except (JSONRPCException, socket.error, HTTPException, ValueError) as error:
         interface_queue.put({'stop': '%s RPC: %s' % (g.rpc_deamon, error)})
     finally:

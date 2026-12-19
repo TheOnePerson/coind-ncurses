@@ -1,5 +1,6 @@
 #!/usr/bin/env python
 import textwrap, time
+import unicodedata
 #from multiprocessing import Queue
 import sys
 is_py2 = sys.version[0] == '2'
@@ -7,7 +8,11 @@ if is_py2:
     from Queue import Empty
 else:
     from queue import Empty
-from unidecode import unidecode
+
+try:
+    from unidecode import unidecode
+except ImportError:
+    unidecode = None
 
 import global_mod as g
 import tx
@@ -20,6 +25,16 @@ import splash
 import console
 import net
 import forks
+
+
+def _wallet_text(text):
+    """Keep wallet display columns ASCII without changing the original RPC data."""
+    if unidecode is not None:
+        return unidecode(text)
+    normalized = unicodedata.normalize('NFKD', text.replace('ß', 'ss').replace('ẞ', 'SS'))
+    plain = ''.join(char for char in normalized if not unicodedata.combining(char))
+    return plain.encode('ascii', 'replace').decode('ascii')
+
 
 def resize(s, state, window, rpc_queue):
     if state['mode'] == 'tx':
@@ -314,7 +329,9 @@ def listsinceblock(s, state, window, rpc_queue, reload = True):
 
             if state['wallet']['verbose'] > 0:
                 if 'comment' in entry and 'to' in entry:
-                    output_string = indent + unidecode(entry['comment'][:comment_maxlen].ljust(comment_maxlen)) + comment_split + unidecode(entry['to'][:comment_maxlen])
+                    comment = _wallet_text(entry['comment'])[:comment_maxlen]
+                    recipient = _wallet_text(entry['to'])[:comment_maxlen]
+                    output_string = indent + comment.ljust(comment_maxlen) + comment_split + recipient
                     state['wallet']['view_string'].append(output_string)
                     state['wallet']['view_colorpair'].append(color)
                 else:
@@ -368,7 +385,7 @@ def listreceivedbyaddress(s, state, window, rpc_queue):
                 color = 2
             address = entry['address']
             amount_text = "%.8f %s" % (amount, unit)
-            label = unidecode(entry.get('account', entry.get('label', '')))
+            label = _wallet_text(entry.get('account', entry.get('label', '')))
             if color == 2:
                 label = "(watchonly) " + label
             if len(address) + len(amount_text) + 1 <= g.x - 3:
@@ -511,6 +528,7 @@ def queue(state, window, interface_queue, rpc_queue=None):
         elif 'txid' in s: txid(s, state, window, rpc_queue)
         elif 'put_txid' in s: put_txid(s, state, window, rpc_queue)
         elif 'sendtoaddress' in s: sendtoaddress(s, state, window, rpc_queue)
+        elif 'console_commands' in s: state['console']['commands'] = s['console_commands']
         elif 'consolecommand' in s: consolecommand(s, state, window, rpc_queue)
         elif 'estimatefee' in s: estimatefee(s, state, window)
 

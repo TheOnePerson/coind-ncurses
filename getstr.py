@@ -10,7 +10,9 @@ import global_mod as g
 # codes to the extended terminfo capabilities kLFT5 and kRIT5.
 _WORD_LEFT = getattr(curses, 'CTL_LEFT', -2)
 _WORD_RIGHT = getattr(curses, 'CTL_RIGHT', -3)
-_EXTENDED_KEYS = {b'kLFT5': _WORD_LEFT, b'kRIT5': _WORD_RIGHT}
+_INSERT_SPACE = (curses.KEY_SIC, getattr(curses, 'SHF_IC', None), getattr(curses, 'CTL_INS', None))
+_EXTENDED_KEYS = {b'kLFT5': _WORD_LEFT, b'kRIT5': _WORD_RIGHT,
+                  b'kIC': curses.KEY_SIC, b'kIC5': curses.KEY_SIC}
 _ESCAPE_KEYS = {
     '[1;5D': _WORD_LEFT, '[1;5C': _WORD_RIGHT,
     '[5D': _WORD_LEFT, '[5C': _WORD_RIGHT,
@@ -20,12 +22,21 @@ _ESCAPE_KEYS = {
     '[F': curses.KEY_END, 'OF': curses.KEY_END,
     '[1~': curses.KEY_HOME, '[4~': curses.KEY_END,
     '[7~': curses.KEY_HOME, '[8~': curses.KEY_END,
-    '[3~': curses.KEY_DC,
+    '[2~': curses.KEY_IC, '[3~': curses.KEY_DC,
+    '[2;2~': curses.KEY_SIC, '[2;5~': curses.KEY_SIC,
 }
 
 
-def _read_key(window):
-    key = window.getch()
+def _read_key(window, masked):
+    # Read a whole character in masked fields, including UTF-8 passphrases.
+    # Each character occupies exactly one mask cell even for wide glyphs.
+    key = window.get_wch() if masked else window.getch()
+    if isinstance(key, str):
+        if key.isprintable() or ord(key) >= 160:
+            return key
+        key = ord(key)
+    if 0 <= key < 256 and chr(key).isprintable():
+        return chr(key)
     if key > curses.KEY_MAX:
         return _EXTENDED_KEYS.get(curses.keyname(key), key)
     if key != 27:
@@ -53,10 +64,13 @@ def _read_key(window):
         window.timeout(-1)
 
 
-def _edit_line(window, capacity, limit, password_char, history):
+def _edit_line(window, capacity, limit, password_char, history, prompt, complete):
     text = ""
     cursor = start = 0
     history_index = len(history)
+    overwrite = False
+    tabs = 0
+    margin = len(prompt)
     while True:
         # Keep the character under the cursor visible, with room for the
         # cursor just past the last character at the end of the line.
@@ -66,22 +80,36 @@ def _edit_line(window, capacity, limit, password_char, history):
             start = cursor - capacity + 1
         start = min(start, max(0, len(text) - capacity))
         visible = text[start:start + capacity]
-        window.move(0, 2)
+        window.move(0, margin)
         window.clrtoeol()
         if visible:
             window.addstr(password_char * len(visible) if password_char else visible)
-        window.move(0, 2 + cursor - start)
+        window.move(0, margin + cursor - start)
         window.refresh()
 
-        key = _read_key(window)
+        key = _read_key(window, bool(password_char))
         if key in (curses.KEY_ENTER, 10, 13):
             return text
         if key == 27:
-            window.move(0, 2)
+            window.move(0, margin)
             window.clrtoeol()
             return ""
 
-        if key == curses.KEY_LEFT:
+        if key == 9 and complete is not None:
+            if not tabs:
+                original_text, original_cursor = text, cursor
+            text, cursor = complete(original_text, original_cursor, tabs)
+            tabs += 1
+            continue
+        tabs = 0
+
+        if key == curses.KEY_IC:
+            overwrite = not overwrite
+            marker = "= " if overwrite and prompt == "> " else prompt
+            window.addstr(0, 0, marker, curses.A_BOLD | (curses.A_REVERSE if overwrite else curses.A_BLINK))
+            with suppress(curses.error):
+                curses.curs_set(2 if overwrite else 1)
+        elif key == curses.KEY_LEFT:
             cursor = max(0, cursor - 1)
         elif key == curses.KEY_RIGHT:
             cursor = min(len(text), cursor + 1)
@@ -117,24 +145,33 @@ def _edit_line(window, capacity, limit, password_char, history):
             else:
                 text = history[history_index]
                 cursor = len(text)
-        elif 0 <= key < 256 and chr(key).isprintable() and (limit is None or len(text) < limit):
-            text = text[:cursor] + chr(key) + text[cursor:]
-            cursor += 1
+        elif key in _INSERT_SPACE or isinstance(key, str):
+            replace = overwrite and isinstance(key, str) and cursor < len(text)
+            if replace or limit is None or len(text) < limit:
+                char = key if isinstance(key, str) else " "
+                after = cursor + 1 if replace else cursor
+                text = text[:cursor] + char + text[after:]
+                cursor += 1
 
 
-def getstr(w, y, x, password_char="", history=None):
+def getstr(w, y, x, password_char="", history=None, complete=None, prompt="> ", clear_on_exit=False):
     """Read one line. w includes the prompt and cursor, or is None for unlimited input."""
     width = g.x - x if w is None else min(w, g.x - x)
-    limit = None if w is None else w - 3
+    prompt = prompt[:width - 2]
+    capacity = width - len(prompt) - 1
+    limit = None if w is None else w - len(prompt) - 1
     window = curses.newwin(1, width, y, x)
     window.keypad(True)
     oldcursor = None
     with suppress(curses.error):
         oldcursor = curses.curs_set(1)
     try:
-        window.addstr("> ", curses.A_BOLD + curses.A_BLINK)
-        result = _edit_line(window, width - 3, limit, password_char, history or ())
-        window.addstr(0, 0, "> ", curses.A_BOLD + curses.color_pair(3))
+        window.addstr(prompt, curses.A_BOLD + curses.A_BLINK)
+        result = _edit_line(window, capacity, limit, password_char, history or (), prompt, complete)
+        if clear_on_exit:
+            window.erase()
+        else:
+            window.addstr(0, 0, prompt, curses.A_BOLD + curses.color_pair(3))
         window.refresh()
         return result
     finally:

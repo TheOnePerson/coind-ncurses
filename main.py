@@ -1,4 +1,4 @@
-#!/usr/bin/env python
+#!/usr/bin/env python3
 
 ###############################################################################
 # bitcoind-ncurses by Amphibian
@@ -8,7 +8,11 @@
 # and of course the bitcoin dev team for that bitcoin gizmo, pretty neat stuff
 ###############################################################################
 
-import multiprocessing, argparse, signal
+import multiprocessing, argparse, signal, sys
+
+if sys.version_info[0] < 3:
+    sys.exit("coind-ncurses requires Python 3. Detected Python %s (%s). "
+             "Run python3 main.py with the same options." % (sys.version.split()[0], sys.executable))
 
 import global_mod as g
 

@@ -138,6 +138,23 @@ class CompatibilityTests(unittest.TestCase):
         self.assertEqual(tx.output_destination({'type': 'pubkeyhash', 'addresses': ['old']}), 'old')
         self.assertEqual(tx.output_destination({'asm': 'OP_RETURN'}), 'OP_RETURN')
 
+    @patch.object(process, 'unidecode', None)
+    def test_wallet_display_without_unidecode(self):
+        state = interface.init_state()
+        entry = dict(txid='test', time=1, category='receive', confirmations=1, amount=1,
+                     address='addr', label='Straße', comment='Café', to='Müller')
+        with patch.multiple(g, x=79, coin_unit='BTC'):
+            process.listsinceblock({'listsinceblock': {'transactions': [entry], 'verbose': 1}},
+                                   state, None, None)
+            process.listreceivedbyaddress({'listreceivedbyaddress': [dict(entry, txids=['test'])]},
+                                          state, None, None)
+        wallet = state['wallet']
+        self.assertIn('Cafe', wallet['view_string'][3])
+        self.assertTrue(wallet['view_string'][3].endswith(' To: Muller'))
+        self.assertEqual(wallet['addresses_view_string'][2], ' Strasse')
+        self.assertEqual(wallet['csv_data'][0]['Label'], 'Straße')
+        self.assertEqual(entry['comment'], 'Café')
+
     @patch('curses.color_pair', return_value=0)
     @patch('curses.newwin')
     def test_home_handles_old_and_new_warnings(self, newwin, color_pair):

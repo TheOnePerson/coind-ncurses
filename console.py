@@ -1,14 +1,20 @@
 #!/usr/bin/env python
-import curses, pprint
+import curses
+import pprint
+import unicodedata
+from collections import deque
 
 import global_mod as g
 import getstr
 import footer
+from console_commands import DEFAULT_COMMANDS, complete_command, prepare_request
 
-def draw_header(editing=False):
+def draw_header(editing=False, private=False):
     win_header = curses.newwin(1, g.x, 0, 0)
-    if editing:
-        hint = "Ctrl+Left/Right by word   Home/End   Up/Down history   Enter run   Esc cancel"
+    if private:
+        hint = "Private input  (Enter: accept, Esc: cancel command)"
+    elif editing:
+        hint = "Tab complete/cycle   Ins >/=   Ctrl+Left/Right by word   Up/Down history   Esc"
     else:
         hint = "(G: enter command, E: erase output)"
     g.addstr_rjust(win_header, 0, hint, curses.A_BOLD + curses.color_pair(5), 1)
@@ -24,58 +30,90 @@ def draw_window(state, window, rpc_queue):
 
     footer.draw_window(state, rpc_queue)
 
+def _wrap_line(line, width):
+    """Keep whitespace and split long values even when there are no word breaks."""
+    if '\t' in line:
+        line = line.expandtabs()
+    if not line.isprintable():
+        # Escape control characters that could move the cursor or stop addstr.
+        line = ''.join(repr(c)[1:-1] if unicodedata.category(c) in ('Cc', 'Cs') else c
+                       for c in line)
+    start = 0
+    while True:
+        # ASCII hashes and raw transactions can span thousands of rows.
+        end = start + width
+        if not line.isascii():
+            end = start
+            cells = 0
+            while end < len(line):
+                char = line[end]
+                if not unicodedata.combining(char):
+                    cells += 2 if unicodedata.east_asian_width(char) in ('W', 'F') else 1
+                if cells > width:
+                    break
+                end += 1
+        if end >= len(line):
+            yield line[start:]
+            return
+        space = line.rfind(' ', start, end)
+        if space > start and not line[start:space].isspace():
+            end = space + 1
+        yield line[start:end]
+        start = end
+
+
 def draw_buffer(state):
-    window_height = g.y - 3
-    win_buffer = curses.newwin(window_height, g.x, 1, 0)
+    height = g.y - 3
+    width = g.x - 2  # Left margin and a free last column for curses.
+    if height < 1 or width < 2:
+        return
+    win_buffer = curses.newwin(height, g.x, 1, 0)
+    history = state['console']
+    command_style = curses.color_pair(2 if state.get('testnet') else 1) | curses.A_BOLD
+    # Keep only the visible page and the rows scrolled off the bottom.
+    rows = deque(maxlen=height + history['offset'])
+    for command, item in zip(history['cbuffer'], history['rbuffer']):
+        rows.extend((row, command_style) for row in _wrap_line('>> ' + command, width))
+        if isinstance(item, str):
+            # Some nodes return literal \n in help text.
+            output = item.replace('\\n', '\n') if command.partition(' ')[0] == 'help' else item
+        else:
+            output = pprint.pformat(item, width=width)
+        for line in output.splitlines() or ['']:
+            rows.extend((row, curses.A_NORMAL) for row in _wrap_line(line, width))
 
-    #TODO: reimplement and print JSON dicts in a more readable format
-    lines = []
-    for index in range(0,len(state['console']['rbuffer'])):
-        command = state['console']['cbuffer'][index]
-        lines.append(">> " + command)
-
-        # rbuffer should always exist if cbuffer does
-        item = state['console']['rbuffer'][index]
-        # str.replace accounts for 'help' sending literal \n
-        lines.extend( pprint.pformat(item,width=(state['x']-2)).replace('\\n','\n').splitlines() )
-
-    numlines = len(lines)
-
-    offset = state['console']['offset']
-    if offset + 1 >= numlines and numlines > 0:
-        offset = numlines - 2
-        state['console']['offset'] = offset
-
-    for index in range(offset, offset + window_height):
-        if index < numlines:
-            if index == offset+window_height-1:
-                win_buffer.addstr(window_height-(index-offset)-1, 1, "...")
-            if index == offset and index:
-                win_buffer.addstr(window_height-(index-offset)-1, 1, "...")
-            else:
-                line = lines[(numlines-1)-index]
-
-                fmt = False
-                if len(line) > 1:
-                    if line[1] == ">":
-                        if state['testnet']:
-                            fmt = curses.color_pair(2) + curses.A_BOLD
-                        else:
-                            fmt = curses.color_pair(1) + curses.A_BOLD
-
-                if len(line) > state['x'] - 1:
-                    win_buffer.addstr(window_height-(index-offset)-1, 1, line[:(state['x']-5)] + '...', fmt)
-                else:
-                    win_buffer.addstr(window_height-(index-offset)-1, 1, line, fmt)
-        elif index == offset and index: 
-            win_buffer.addstr(window_height-(index-offset)-1, 1, "...")
- 
+    # Clamp scrolling at the oldest row, including after a resize.
+    history['offset'] = max(0, len(rows) - height)
+    first_y = max(0, height - len(rows))
+    for y, (text, style) in zip(range(first_y, height), rows):
+        win_buffer.addstr(y, 1, text, style)
     win_buffer.refresh()
 
 def draw_input_box(state, rpc_queue):
+    row = state['y'] - 2
+    names = state['console'].get('commands', DEFAULT_COMMANDS)
+
+    def complete(text, cursor, step):
+        return complete_command(text, cursor, step, names)
+
+    def ask(name):
+        draw_header(private=True)
+        return getstr.getstr(None, row, 1, password_char='*', prompt=name[:g.x // 2] + ': ',
+                             clear_on_exit=True)
+
     draw_header(editing=True)
-    entered_command = getstr.getstr(None, state['y'] - 2, 1, history=state['console']['cbuffer']).strip()
-    draw_header()
-    if entered_command:
-        rpc_queue.put({'consolecommand': entered_command})
+    try:
+        line = getstr.getstr(None, row, 1, history=state['console']['cbuffer'],
+                             complete=complete, clear_on_exit=True).strip()
+        if not line:
+            return
+        request = prepare_request(line, ask)
+    except ValueError as error:
+        state['rpc_error'] = '%s. Press G to try again.' % error
+        footer.draw_window(state, rpc_queue)
+        return
+    finally:
+        draw_header()
+    if request is not None:
+        rpc_queue.put(request)
         footer.draw_window(state, rpc_queue)
