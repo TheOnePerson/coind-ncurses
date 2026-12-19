@@ -1,85 +1,147 @@
 #!/usr/bin/env python
+import curses
+import time
+from contextlib import suppress
+
 import global_mod as g
-import curses, time
-import sys
 
-def getstr(w, y, x, password_char = "", history = None):
-    # Scroll long addresses and labels without shortening the submitted value.
-    width = min(w, g.x - x)
-    window = curses.newwin(1, width, y, x)
-    if history is None:
-        history = []
 
-    def redraw(value):
-        visible = value[-(width - 3):]
+# PDCurses defines these keys directly. ncurses assigns terminal-specific
+# codes to the extended terminfo capabilities kLFT5 and kRIT5.
+_WORD_LEFT = getattr(curses, 'CTL_LEFT', -2)
+_WORD_RIGHT = getattr(curses, 'CTL_RIGHT', -3)
+_EXTENDED_KEYS = {b'kLFT5': _WORD_LEFT, b'kRIT5': _WORD_RIGHT}
+_ESCAPE_KEYS = {
+    '[1;5D': _WORD_LEFT, '[1;5C': _WORD_RIGHT,
+    '[5D': _WORD_LEFT, '[5C': _WORD_RIGHT,
+    '[D': curses.KEY_LEFT, '[C': curses.KEY_RIGHT,
+    '[A': curses.KEY_UP, '[B': curses.KEY_DOWN,
+    '[H': curses.KEY_HOME, 'OH': curses.KEY_HOME,
+    '[F': curses.KEY_END, 'OF': curses.KEY_END,
+    '[1~': curses.KEY_HOME, '[4~': curses.KEY_END,
+    '[7~': curses.KEY_HOME, '[8~': curses.KEY_END,
+    '[3~': curses.KEY_DC,
+}
+
+
+def _read_key(window):
+    key = window.getch()
+    if key > curses.KEY_MAX:
+        return _EXTENDED_KEYS.get(curses.keyname(key), key)
+    if key != 27:
+        return key
+
+    # Some terminals send escape sequences absent from their terminfo entry.
+    # A standalone Escape still cancels the input.
+    window.timeout(30)
+    try:
+        prefix = window.getch()
+        if prefix not in (ord('['), ord('O')):
+            if prefix != -1:
+                curses.ungetch(prefix)
+            return 27
+        sequence = chr(prefix)
+        for _ in range(8):
+            key = window.getch()
+            if not 32 <= key <= 126:
+                return -1
+            sequence += chr(key)
+            if key >= 64:  # final byte of a terminal control sequence
+                return _ESCAPE_KEYS.get(sequence, -1)
+        return -1
+    finally:
+        window.timeout(-1)
+
+
+def _edit_line(window, capacity, limit, password_char, history):
+    text = ""
+    cursor = start = 0
+    history_index = len(history)
+    while True:
+        # Keep the character under the cursor visible, with room for the
+        # cursor just past the last character at the end of the line.
+        if cursor < start:
+            start = cursor
+        elif cursor >= start + capacity:
+            start = cursor - capacity + 1
+        start = min(start, max(0, len(text) - capacity))
+        visible = text[start:start + capacity]
         window.move(0, 2)
         window.clrtoeol()
         if visible:
             window.addstr(password_char * len(visible) if password_char else visible)
+        window.move(0, 2 + cursor - start)
+        window.refresh()
 
-    result = ""
-    window.addstr("> ", curses.A_BOLD + curses.A_BLINK)
-    window.refresh()
-    window.keypad(True)
-    oldcursor = 0
-    history.append("")
-    history_cursor = len(history) - 1
-    global fs_encoding
-    try:
-        oldcursor = curses.curs_set(1)
-    except:
-        pass
-
-    while True:
-        try:
-            character = -1
-            while (character < 0):
-                character = window.getch()
-        except:
-            break
-
-        if character == curses.KEY_ENTER or character == ord('\n'):
-            break
-
-        elif character == 27:      # ESC
+        key = _read_key(window)
+        if key in (curses.KEY_ENTER, 10, 13):
+            return text
+        if key == 27:
             window.move(0, 2)
             window.clrtoeol()
-            result = ""
-            break
+            return ""
 
-        elif character == curses.KEY_BACKSPACE or character == 127:
-            if len(result):
-                result = result[:-1]
-                redraw(result)
-                continue
+        if key == curses.KEY_LEFT:
+            cursor = max(0, cursor - 1)
+        elif key == curses.KEY_RIGHT:
+            cursor = min(len(text), cursor + 1)
+        elif key == curses.KEY_HOME:
+            cursor = 0
+        elif key == curses.KEY_END:
+            cursor = len(text)
+        elif key == _WORD_LEFT:
+            while cursor and text[cursor - 1].isspace():
+                cursor -= 1
+            while cursor and not text[cursor - 1].isspace():
+                cursor -= 1
+        elif key == _WORD_RIGHT:
+            while cursor < len(text) and not text[cursor].isspace():
+                cursor += 1
+            while cursor < len(text) and text[cursor].isspace():
+                cursor += 1
+        elif key in (curses.KEY_BACKSPACE, 8, 127) and cursor:
+            text = text[:cursor - 1] + text[cursor:]
+            cursor -= 1
+        elif key == curses.KEY_DC:
+            text = text[:cursor] + text[cursor + 1:]
+        elif key == curses.KEY_UP and history_index > 0:
+            if history_index == len(history):
+                draft = text, cursor
+            history_index -= 1
+            text = history[history_index]
+            cursor = len(text)
+        elif key == curses.KEY_DOWN and history_index < len(history):
+            history_index += 1
+            if history_index == len(history):
+                text, cursor = draft
+            else:
+                text = history[history_index]
+                cursor = len(text)
+        elif 0 <= key < 256 and chr(key).isprintable() and (limit is None or len(text) < limit):
+            text = text[:cursor] + chr(key) + text[cursor:]
+            cursor += 1
 
-        elif character == curses.KEY_UP:
-            if history_cursor > 0:
-                history_cursor -= 1
-                result = history[history_cursor]
-                redraw(result)
-                continue
 
-        elif character == curses.KEY_DOWN:
-            if history_cursor + 1 < len(history):
-                history_cursor += 1
-                result = history[history_cursor]
-                redraw(result)
-                continue
-
-        elif (character < 256 and (len(chr(character).strip()) > 0 or character == 32) and len(result) < w-3): # ascii range TODO: unicode
-                result += chr(character)
-                redraw(result)
-
-    window.addstr(0, 0, "> ", curses.A_BOLD + curses.color_pair(3))
-    window.refresh()
-
+def getstr(w, y, x, password_char="", history=None):
+    """Read one line. w includes the prompt and cursor, or is None for unlimited input."""
+    width = g.x - x if w is None else min(w, g.x - x)
+    limit = None if w is None else w - 3
+    window = curses.newwin(1, width, y, x)
+    window.keypad(True)
+    oldcursor = None
+    with suppress(curses.error):
+        oldcursor = curses.curs_set(1)
     try:
-        curses.curs_set(oldcursor)
-    except:
-        pass
-    window.keypad(False)
-    return result
+        window.addstr("> ", curses.A_BOLD + curses.A_BLINK)
+        result = _edit_line(window, width - 3, limit, password_char, history or ())
+        window.addstr(0, 0, "> ", curses.A_BOLD + curses.color_pair(3))
+        window.refresh()
+        return result
+    finally:
+        window.keypad(False)
+        if oldcursor is not None:
+            with suppress(curses.error):
+                curses.curs_set(oldcursor)
 
 '''
   This class provides some basic support for user keyboard input
@@ -115,21 +177,14 @@ class UserInput(object):
         self._window.refresh()
         self._y = y_here + 1
     
-    def getstr(self, maxwidth = -1, y = -1, x = 1):
-        (win_x, win_y) = self._window.getmaxyx()
-        width = win_x-3 if maxwidth == -1 else maxwidth+3
-        win_y = self._y if y == -1 else y
-        result = sys.modules["getstr"].getstr(width, win_y, x)
+    def getstr(self, maxwidth=-1, y=-1, x=1, password_char=""):
+        width = None if maxwidth == -1 else maxwidth + 3
+        result = getstr(width, self._y if y == -1 else y, x, password_char)
         self.nextline()
         return result
-    
-    def getpasswdstr(self, maxwidth = -1, y = -1, x = 1):
-        (win_x, win_y) = self._window.getmaxyx()
-        width = win_x-3 if maxwidth == -1 else maxwidth + 3
-        win_y = self._y if y == -1 else y
-        result = sys.modules["getstr"].getstr(width, win_y, x, "*")
-        self.nextline()
-        return result
+
+    def getpasswdstr(self, maxwidth=-1, y=-1, x=1):
+        return self.getstr(maxwidth, y, x, password_char="*")
 
     def continue_yesno(self, defaultyes=True, message=""):
         self.addline(("OK, do you want to continue? " if message == "" else message) + ("[Y/n]" if defaultyes else "[y/N]"), curses.color_pair(5) + curses.A_BOLD)

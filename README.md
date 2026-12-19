@@ -53,6 +53,24 @@ python main.py --config=/path/to/bitcoin.conf --wallet "wallet name"
 python main.py -m BCH --config=/path/to/bch.conf
 ```
 
+## Editing commands and text fields
+
+Press **C** and then **G** to enter a console command. Use **Up** and **Down**
+to browse previous commands. Moving down past the most recent command restores
+your draft and cursor position. **Enter** runs the command and **Esc** cancels it.
+
+The console, block and transaction searches, and wallet fields share these keys.
+
+| Keys | Action |
+| --- | --- |
+| Left / Right | Move one character. |
+| Ctrl+Left / Ctrl+Right | Jump to the previous or next word start. Spaces separate words. |
+| Home / End | Jump to the start or end of the line. |
+| Backspace / Delete | Remove the character before or under the cursor. |
+
+Typing inserts text at the cursor. Long commands scroll horizontally and are
+submitted in full. Passphrases stay masked while you edit them.
+
 ## Bitcoin Core wallets
 
 * With one loaded wallet, no wallet argument is needed. With several wallets, select one

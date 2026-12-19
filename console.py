@@ -5,13 +5,19 @@ import global_mod as g
 import getstr
 import footer
 
+def draw_header(editing=False):
+    win_header = curses.newwin(1, g.x, 0, 0)
+    if editing:
+        hint = "Ctrl+Left/Right by word   Home/End   Up/Down history   Enter run   Esc cancel"
+    else:
+        hint = "(G: enter command, E: erase output)"
+    g.addstr_rjust(win_header, 0, hint, curses.A_BOLD + curses.color_pair(5), 1)
+    win_header.refresh()
+
 def draw_window(state, window, rpc_queue):
     window.clear()
     window.refresh()
-    win_header = curses.newwin(1, g.x, 0, 0)
-
-    g.addstr_rjust(win_header, 0, "(G: enter command, E: erase output)", curses.A_BOLD + curses.color_pair(5), 1)
-    win_header.refresh()
+    draw_header()
 
     if len(state['console']['rbuffer']):
         draw_buffer(state)
@@ -67,12 +73,9 @@ def draw_buffer(state):
     win_buffer.refresh()
 
 def draw_input_box(state, rpc_queue):
-    entered_command = getstr.getstr(state['x'], state['y']-2, 1, '', state['console']['cbuffer'][0::1]).strip() # w, y, x
-
-    if entered_command == "":
-        pass
-    else:
-        s = {'consolecommand': entered_command}
-        rpc_queue.put(s)
+    draw_header(editing=True)
+    entered_command = getstr.getstr(None, state['y'] - 2, 1, history=state['console']['cbuffer']).strip()
+    draw_header()
+    if entered_command:
+        rpc_queue.put({'consolecommand': entered_command})
         footer.draw_window(state, rpc_queue)
-        
