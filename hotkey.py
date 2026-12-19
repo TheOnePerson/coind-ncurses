@@ -1,7 +1,9 @@
 #/usr/bin/env python
 import curses
+from functools import partial
 
 import global_mod as g
+import getstr
 import tx
 import block
 import mempool
@@ -105,13 +107,58 @@ def key_f(state, window, rpc_queue):
     rpc_queue.put('getchaintips')
     change_mode(state, window, 'forks', rpc_queue)
 
-def key_g(state, window, rpc_queue):
+def _transaction_list(state):
+    if state['mode'] == 'mempool':
+        pool = state.get('mempool', {})
+        return pool, pool.get('transactions'), mempool.draw_transactions
+    blocks = state['blocks']
+    current = blocks.get(str(blocks.get('browse_height')), {})
+    return blocks, current.get('tx'), block.draw_transactions
+
+
+def _move_transaction(state, direction, page=False):
+    listing, txids, draw = _transaction_list(state)
+    if not txids:
+        return
+    # One header line and two rows of overlap when paging in either direction.
+    step = direction * (max(1, g.viewport_height - 3) if page else 1)
+    cursor = listing['cursor']
+    target = max(0, min(cursor + step, len(txids) - 1))
+    if target != cursor:
+        if page:
+            listing['offset'] = max(0, listing['offset'] + target - cursor)
+        listing['cursor'] = target
+        draw(state)
+
+
+def _jump_to_transaction(state, rpc_queue, listing, count, draw):
+    prompt = ' Go to transaction row (1-{:,d}, Esc to cancel): '.format(count)
+    text = getstr.getstr(None, state['y'] - 1, 0, prompt=prompt, clear_on_exit=True).strip()
+    if text:
+        # Accept plain digits or the thousands separators shown in the list.
+        try:
+            row = int(text.replace(',', ''))
+        except ValueError:
+            row = 0
+        if 1 <= row <= count and (text.isdecimal() or text == format(row, ',d')):
+            listing['cursor'] = row - 1
+            draw(state, center=True)
+        else:
+            state['rpc_error'] = 'Invalid row. Press g and enter a number from 1 to {:,d}.'.format(count)
+    footer.draw_window(state, rpc_queue)
+
+
+def key_g(state, window, rpc_queue, shift=False):
     if state['mode'] == 'tx':
         state['mode'] = "transaction-input"
         tx.draw_input_window(state, window, rpc_queue)
-    elif state['mode'] == "block":
-        state['mode'] = "block-input"
-        block.draw_input_window(state, window, rpc_queue)
+    elif state['mode'] in ('mempool', 'block'):
+        listing, txids, draw = _transaction_list(state)
+        if state['mode'] == 'block' and (shift or txids is None):
+            state['mode'] = "block-input"
+            block.draw_input_window(state, window, rpc_queue)
+        elif txids:
+            _jump_to_transaction(state, rpc_queue, listing, len(txids), draw)
     elif state['mode'] == "console":
         console.draw_input_box(state, rpc_queue)
 
@@ -162,28 +209,8 @@ def scroll_down(state, window, rpc_queue):
                 state['tx']['out_offset'] += 1
                 tx.draw_outputs(state)
 
-    elif state['mode'] == "mempool":
-        if 'mempool' in state:
-            if 'transactions' in state['mempool']:
-                txdata = state['mempool']['transactions']
-                if state['mempool']['cursor'] < (len(txdata) - 1):
-                    state['mempool']['cursor'] += 1
-                    window_height = g.viewport_height
-                    if (state['mempool']['cursor'] - state['mempool']['offset']) > window_height - 2:
-                        state['mempool']['offset'] += 1
-                    mempool.draw_transactions(state)
-
-    elif state['mode'] == "block":
-        if 'blocks' in state:
-            height = str(state['blocks']['browse_height'])
-            if height in state['blocks']:
-                blockdata = state['blocks'][height]
-                if state['blocks']['cursor'] < (len(blockdata['tx']) - 1):
-                    state['blocks']['cursor'] += 1
-                    window_height = g.viewport_height
-                    if (state['blocks']['cursor'] - state['blocks']['offset']) > window_height - 2:
-                        state['blocks']['offset'] += 1
-                    block.draw_transactions(state)
+    elif state['mode'] in ('mempool', 'block'):
+        _move_transaction(state, 1)
 
     elif state['mode'] == "peers":
         if 'peerinfo' in state and 'peerinfo_offset' in state:
@@ -239,21 +266,8 @@ def scroll_up(state, window, rpc_queue):
                 state['tx']['out_offset'] -= 1
                 tx.draw_outputs(state)
 
-    elif state['mode'] == "mempool":
-        if 'mempool' in state:
-            if state['mempool']['cursor'] > 0:
-                if (state['mempool']['cursor'] - state['mempool']['offset']) == 0:
-                    state['mempool']['offset'] -= 1
-                state['mempool']['cursor'] -= 1
-                mempool.draw_transactions(state)
-
-    elif state['mode'] == "block":
-        if 'blocks' in state:
-            if state['blocks']['cursor'] > 0:
-                if (state['blocks']['cursor'] - state['blocks']['offset']) == 0:
-                    state['blocks']['offset'] -= 1
-                state['blocks']['cursor'] -= 1
-                block.draw_transactions(state)
+    elif state['mode'] in ('mempool', 'block'):
+        _move_transaction(state, -1)
 
     elif state['mode'] == "peers":
         if 'peerinfo' in state and 'peerinfo_offset' in state:
@@ -291,33 +305,8 @@ def scroll_up_page(state, window, rpc_queue):
         state['console']['offset'] += window_height
         console.draw_buffer(state)
 
-    elif state['mode'] == "block":
-        if 'blocks' in state:
-            window_height = state['y'] - 7
-            if state['blocks']['cursor'] >= window_height - 2:
-                if state['blocks']['offset'] >= window_height - 2:
-                    state['blocks']['offset'] -= window_height - 2
-                else:
-                    state['blocks']['offset'] = 0
-                state['blocks']['cursor'] -= window_height - 2
-            else:
-                state['blocks']['cursor'] = 0
-                state['blocks']['offset'] = 0
-            block.draw_transactions(state)
-
-    elif state['mode'] == "mempool":
-        if 'mempool' in state:
-            window_height = state['y'] - 2
-            if state['mempool']['cursor'] >= window_height - 2:
-                if state['mempool']['offset'] >= window_height - 2:
-                    state['mempool']['offset'] -= window_height - 2
-                else:
-                    state['mempool']['offset'] = 0
-                state['mempool']['cursor'] -= window_height - 2
-            else:
-                state['mempool']['cursor'] = 0
-                state['mempool']['offset'] = 0
-            mempool.draw_transactions(state)
+    elif state['mode'] in ('mempool', 'block'):
+        _move_transaction(state, -1, page=True)
 
 def scroll_down_page(state, window, rpc_queue):
     if state['mode'] == "console":
@@ -328,32 +317,8 @@ def scroll_down_page(state, window, rpc_queue):
             state['console']['offset'] = 0
         console.draw_buffer(state)
 
-    elif state['mode'] == "block":
-        if 'blocks' in state:
-            height = str(state['blocks']['browse_height'])
-            if height in state['blocks']:
-                blockdata = state['blocks'][height]
-                window_height = g.viewport_height
-                if state['blocks']['cursor'] < (len(blockdata['tx']) - window_height - 3):
-                    state['blocks']['cursor'] += window_height - 3
-                else:
-                    state['blocks']['cursor'] = len(blockdata['tx']) - 1
-                if (state['blocks']['offset'] < (len(blockdata['tx']) - window_height - 3)):
-                    state['blocks']['offset'] += window_height - 3
-                block.draw_transactions(state)
-
-    elif state['mode'] == "mempool":
-        if 'mempool' in state:
-            if state['mempool'].get('transactions'):
-                txdata = state['mempool']['transactions']
-                window_height = g.viewport_height
-                if state['mempool']['cursor'] < (len(txdata) - window_height - 3):
-                    state['mempool']['cursor'] += window_height - 3
-                else:
-                    state['mempool']['cursor'] = len(txdata) - 1
-                if (state['mempool']['offset'] < (len(txdata) - window_height - 3)):
-                    state['mempool']['offset'] += window_height - 3
-                mempool.draw_transactions(state)
+    elif state['mode'] in ('mempool', 'block'):
+        _move_transaction(state, 1, page=True)
 
 def toggle_submode(state, window, rpc_queue):
     if state['mode'] == 'tx':
@@ -535,7 +500,7 @@ keymap = {
     ord('S'): key_s,
 
     ord('g'): key_g,
-    ord('G'): key_g,
+    ord('G'): partial(key_g, shift=True),
 
     ord('f'): key_f,
     ord('F'): key_f,

@@ -5,6 +5,27 @@ import global_mod as g
 from getstr import UserInput
 import footer
 
+def draw_transaction_rows(window, listing, txids, number_format, center=False):
+    """Keep the selected transaction visible in a block or mempool list."""
+    rows = window.getmaxyx()[0] - 1  # The first line holds the list header.
+    cursor = max(0, min(listing.get('cursor', 0), len(txids) - 1))
+    offset = cursor - rows // 2 if center else listing.get('offset', 0)
+    # Fill the page near either end, then keep the cursor on screen after a resize.
+    offset = max(0, min(offset, len(txids) - rows))
+    offset = max(cursor - rows + 1, min(offset, cursor))
+    listing.update(cursor=cursor, offset=offset)
+
+    for index in range(offset, min(offset + rows, len(txids))):
+        y = index - offset + 1
+        if index == cursor:
+            window.addstr(y, 1, ">", curses.A_REVERSE | curses.A_BOLD)
+        elif y == 1 and offset:
+            window.addstr(y, 1, "^")
+        elif y == rows and index + 1 < len(txids):
+            window.addstr(y, 1, "v")
+        window.addstr(y, 3, format(index + 1, number_format) + ": " + txids[index])
+
+
 def output_destination(script):
     if script.get('address'):
         return script['address']

@@ -62,6 +62,17 @@ python3 main.py --config=/path/to/bitcoin.conf --wallet "wallet name"
 python3 main.py -m BCH --config=/path/to/bch.conf
 ```
 
+## Jumping to a transaction
+
+In **Mempool** or a loaded **Block**, press **g**, enter a row number and
+press **Enter** to select the transaction. Rows start at 1. Both `1234` and
+`1,234` select the same row. Press **Enter** again to open the transaction.
+**Esc** or an empty entry cancels the jump. Refreshing the mempool with **M**
+can change the row numbers.
+
+In **Block**, use **Shift+G** to look up a block by height, hash or timestamp.
+When no block is loaded, **g** also opens the block search.
+
 ## Editing commands and text fields
 
 Press **C** and then **G** to enter a console command. Use **Up** and **Down**

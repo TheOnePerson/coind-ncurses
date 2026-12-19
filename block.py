@@ -4,6 +4,7 @@ import curses, time, calendar
 import global_mod as g
 from getstr import UserInput
 import footer
+import tx
 
 def draw_window(state, window, rpc_queue=None):
     window.clear()
@@ -16,7 +17,7 @@ def draw_window(state, window, rpc_queue=None):
             blockdata = state['blocks'][height]
 
             win_header.addstr(0, 1, "Height: " + "{:,d}".format(int(height)), curses.A_BOLD)
-            g.addstr_rjust(win_header, 0, "(J/K: browse, HOME/END: quicker, L: latest, G: seek)", curses.A_BOLD, 1)
+            g.addstr_rjust(win_header, 0, "(J/K: 1, Home/End: 1000, L: latest, Shift+G: find block)", curses.A_BOLD, 1)
             win_header.addstr(1, 1, "Hash: " + blockdata['hash'], curses.A_BOLD)
             win_header.addstr(2, 1, "Root: " + blockdata['merkleroot'], curses.A_BOLD)
             win_header.addstr(3, 1, str("{:,d}".format(int(blockdata['size']))) + " bytes (" + str(blockdata['size']/1024) + " KB)       ", curses.A_BOLD)
@@ -46,36 +47,18 @@ def draw_window(state, window, rpc_queue=None):
     win_header.refresh()
     footer.draw_window(state, rpc_queue)
 
-def draw_transactions(state):
+def draw_transactions(state, center=False):
     g.viewport_height = state['y'] - 6
     win_transactions = curses.newwin(g.viewport_height, g.x, 5, 0)
 
     height = str(state['blocks']['browse_height'])
     blockdata = state['blocks'][height]
     tx_count = len(blockdata['tx'])
-    bytes_per_tx = blockdata['size'] // tx_count
+    bytes_per_tx = blockdata['size'] // tx_count if tx_count else 0
 
     win_transactions.addstr(0, 1, "Transactions: " + "{: 4,d}".format(int(tx_count)) + " (" + str(bytes_per_tx) + " bytes/tx)", curses.A_BOLD + curses.color_pair(5))
-    g.addstr_rjust(win_transactions, 0, "(UP/DOWN: scroll, ENTER: view)", curses.A_BOLD + curses.color_pair(5), 1)
-    # reset cursor if it's been resized off the bottom
-    if state['blocks']['cursor'] > state['blocks']['offset'] + (g.viewport_height - 2):
-        state['blocks']['offset'] = state['blocks']['cursor'] - (g.viewport_height - 2)
-
-    offset = state['blocks']['offset']
-
-    for index in range(offset, offset+g.viewport_height-1):
-        if index < len(blockdata['tx']):
-            if index == state['blocks']['cursor']:
-                win_transactions.addstr(index+1-offset, 1, ">", curses.A_REVERSE + curses.A_BOLD)
-
-            condition = (index == offset+g.viewport_height-2) and (index+1 < len(blockdata['tx']))
-            condition = condition or ( (index == offset) and (index > 0) )
-
-            if condition:
-                win_transactions.addstr(index+1-offset, 3, "...")
-            else:
-                win_transactions.addstr(index+1-offset, 3, "{: 5d}".format(int(index) + 1) + ": " + blockdata['tx'][index])
-
+    g.addstr_rjust(win_transactions, 0, "(Up/Down, g: go to row, Enter: view)", curses.A_BOLD + curses.color_pair(5), 1)
+    tx.draw_transaction_rows(win_transactions, state['blocks'], blockdata['tx'], '5d', center)
     win_transactions.refresh()
 
 def draw_input_window(state, window, rpc_queue):
@@ -87,6 +70,10 @@ def draw_input_window(state, window, rpc_queue):
     UI.addline("please enter block height or hash", curses.A_BOLD)
     UI.addline("or timestamp (accepted formats: YYYY-MM-DD hh:mm:ss, YYYY-MM-DD):", curses.A_BOLD)
     entered_block = UI.getstr(64)
+    if not entered_block:
+        state['mode'] = 'block'
+        draw_window(state, window, rpc_queue)
+        return
     
     entered_block_timestamp = 0
 
@@ -116,9 +103,9 @@ def draw_input_window(state, window, rpc_queue):
 
     elif (len(entered_block) < 9) and entered_block.isdigit() and (int(entered_block) <= state['mininginfo']['blocks']):
         if entered_block in state['blocks']:
-            state['blocks']['browse_height'] = int(entered_block)
+            state['blocks'].update(browse_height=int(entered_block), cursor=0, offset=0)
             state['mode'] = "block"
-            draw_window(state, window)
+            draw_window(state, window, rpc_queue)
         else:
             s = {'getblockhash': int(entered_block)}
             rpc_queue.put(s)
