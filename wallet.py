@@ -102,56 +102,59 @@ def draw_window(state, window, rpc_queue=None, do_clear = True):
 	win_header.refresh()
 	footer.draw_window(state, rpc_queue)
 
+def list_edge(state, end):
+	data = state['wallet']
+	if data['mode'] == 'tx' and data.get('transactions'):
+		data['cursor'] = len(data['transactions']) - 1 if end else 0
+		data['offset'] = max(0, len(data['view_string']) - (state['y'] - 6)) if end else 0
+		draw_transactions(state)
+	elif data['mode'] == 'addresses' and data.get('addresses_view_string'):
+		data['offset'] = max(0, len(data['addresses_view_string']) - (state['y'] - 6)) if end else 0
+		draw_addresses(state)
+
+
+def _draw_lines(win, lines, colors, offset, selected=None):
+	for index in range(offset, min(len(lines), offset + g.viewport_heigth - 1)):
+		y = index + 1 - offset
+		win.addstr(y, 1, lines[index][:g.x - 3], curses.color_pair(colors[index]))
+		if index == selected:
+			win.addstr(y, 1, ">", curses.A_REVERSE | curses.A_BOLD)
+
+
 def draw_transactions(state):
 	g.viewport_heigth = g.y - 5
-	win_transactions = curses.newwin(g.viewport_heigth, g.x, 4, 0)
+	win = curses.newwin(g.viewport_heigth, g.x, 4, 0)
+	data = state['wallet']
+	style = curses.A_BOLD | curses.color_pair(5)
+	win.addstr(0, 1, "{:,d} transactions:".format(len(data['transactions'])), style)
+	caption = "(Up/Down Home/End, Enter:view, V:{}verbose)".format("less " if data['verbose'] else "")
+	g.addstr_rjust(win, 0, caption, style, 1)
 
-	win_transactions.addstr(0, 1, "{:,d}".format(len(state['wallet']['transactions'])) + " transactions:", curses.A_BOLD + curses.color_pair(5))
-	caption = "(UP/DOWN: scroll, ENTER: view, V: less verbose)" if state['wallet']['verbose'] > 0 else "(UP/DOWN: scroll, ENTER: view, V: verbose, O: Output tx)"
-	g.addstr_rjust(win_transactions, 0, caption, curses.A_BOLD + curses.color_pair(5), 1)
-	
-	offset = state['wallet']['offset']
+	# Wallet entries occupy four lines, or five with comments enabled.
+	lines = 5 if data['verbose'] else 4
+	first = data['cursor'] * lines
+	capacity = g.viewport_heigth - 1
+	offset = min(data['offset'], first, len(data['view_string']) - capacity)
+	data['offset'] = max(0, offset, first + lines - capacity)
+	_draw_lines(win, data['view_string'], data['view_colorpair'], data['offset'], first + 1)
+	win.refresh()
 
-	for index in range(offset, offset + g.viewport_heigth - 1):
-		if index < len(state['wallet']['view_string']):
-				condition = (index == offset + g.viewport_heigth - 2) and (index+1 < len(state['wallet']['view_string']))
-				condition = condition or ( (index == offset) and (index > 0) )
-
-				if condition:
-					win_transactions.addstr(index+1-offset, 1, "...")
-				else:
-					win_transactions.addstr(index+1-offset, 1, state['wallet']['view_string'][index][:g.x - 3], curses.color_pair(state['wallet']['view_colorpair'][index]))
-
-				if index == (state['wallet']['cursor']* (5 if state['wallet']['verbose'] > 0 else 4) + 1):
-					win_transactions.addstr(index+1-offset, 1, ">", curses.A_REVERSE + curses.A_BOLD)
-
-	win_transactions.refresh()
 
 def draw_addresses(state):
 	g.viewport_heigth = g.y - 5
-	win_addresses = curses.newwin(g.viewport_heigth, g.x, 4, 0)
-	offset = state['wallet']['offset']
-
-	if 'addresses_view_string' in state['wallet']:
-
-		win_addresses.addstr(0, 1, str(len(state['wallet']['addresses_view_string']) // 4) + " addresses:", curses.A_BOLD + curses.color_pair(5))
-		g.addstr_rjust(win_addresses, 0, "(UP/DOWN: scroll)", curses.A_BOLD + curses.color_pair(5), 1)
-		
-		for index in range(offset, offset + g.viewport_heigth - 1):
-			if index < len(state['wallet']['addresses_view_string']):
-					condition = (index == offset + g.viewport_heigth - 2) and (index+1 < len(state['wallet']['addresses_view_string']))
-					condition = condition or ( (index == offset) and (index > 0) )
-
-					if condition:
-						win_addresses.addstr(index+1-offset, 1, "...")
-					else:
-						win_addresses.addstr(index+1-offset, 1, state['wallet']['addresses_view_string'][index][:g.x - 3], curses.color_pair(state['wallet']['addresses_view_colorpair'][index]))
-
+	win = curses.newwin(g.viewport_heigth, g.x, 4, 0)
+	data = state['wallet']
+	if 'addresses_view_string' in data:
+		lines = data['addresses_view_string']
+		style = curses.A_BOLD | curses.color_pair(5)
+		win.addstr(0, 1, str(len(lines) // 4) + " addresses:", style)
+		g.addstr_rjust(win, 0, "(Up/Down: scroll, Home/End: first/last)", style, 1)
+		data['offset'] = max(0, min(data['offset'], len(lines) - (g.viewport_heigth - 1)))
+		_draw_lines(win, lines, data['addresses_view_colorpair'], data['offset'])
 	else:
-		g.addstr_cjust(win_addresses, 0, "...waiting for address information being processed...", curses.A_BOLD + curses.color_pair(3))
-		# win_addresses.addstr(1, 1, "...waiting for address information being processed...", curses.A_BOLD + curses.color_pair(3))
+		g.addstr_cjust(win, 0, "...waiting for address information being processed...", curses.A_BOLD + curses.color_pair(3))
+	win.refresh()
 
-	win_addresses.refresh()
 
 def draw_fee_input_window(state, window, rpc_queue):
 	color = curses.color_pair(1)

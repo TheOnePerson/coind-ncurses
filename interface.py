@@ -7,6 +7,7 @@ import monitor
 import process
 import hotkey
 import splash
+import tx_search
 
 def check_window_size(interface_queue, state, window, min_y, min_x, max_y, max_x):
     # TODO: use SIGWINCH interrupt
@@ -71,6 +72,8 @@ def loop(state, window, interface_queue, rpc_queue):
             iterations = 0
             if state['mode'] == "home":
                 monitor.draw_window(state, window, rpc_queue, False)
+            elif tx_search.visible(state) and state['address_search']['running']:
+                tx_search.draw(state)
 
         if hotkey.check(state, window, rpc_queue): # poll for user input
             break # returns 1 when quit key is pressed
@@ -79,11 +82,12 @@ def loop(state, window, interface_queue, rpc_queue):
 
     return False
 
-def main(interface_queue, rpc_queue):
+def main(interface_queue, rpc_queue, search_queue=None):
     window = init_curses()
     error_message = False
     try:
         state = init_state()
+        state['search_queue'] = search_queue
         splash.draw_window(state, window, rpc_queue)
         error_message = loop(state, window, interface_queue, rpc_queue)
     finally: # restore sane terminal state, end RPC thread

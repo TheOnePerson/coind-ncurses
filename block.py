@@ -17,7 +17,7 @@ def draw_window(state, window, rpc_queue=None):
             blockdata = state['blocks'][height]
 
             win_header.addstr(0, 1, "Height: " + "{:,d}".format(int(height)), curses.A_BOLD)
-            g.addstr_rjust(win_header, 0, "(J/K: 1, Home/End: 1000, L: latest, Shift+G: find block)", curses.A_BOLD, 1)
+            g.addstr_rjust(win_header, 0, "(j/k: 1, Shift+J/K: 1000, L: latest, Shift+G: find block)", curses.A_BOLD, 1)
             win_header.addstr(1, 1, "Hash: " + blockdata['hash'], curses.A_BOLD)
             win_header.addstr(2, 1, "Root: " + blockdata['merkleroot'], curses.A_BOLD)
             win_header.addstr(3, 1, str("{:,d}".format(int(blockdata['size']))) + " bytes (" + str(blockdata['size']/1024) + " KB)       ", curses.A_BOLD)
@@ -57,7 +57,7 @@ def draw_transactions(state, center=False):
     bytes_per_tx = blockdata['size'] // tx_count if tx_count else 0
 
     win_transactions.addstr(0, 1, "Transactions: " + "{: 4,d}".format(int(tx_count)) + " (" + str(bytes_per_tx) + " bytes/tx)", curses.A_BOLD + curses.color_pair(5))
-    g.addstr_rjust(win_transactions, 0, "(Up/Down, g: go to row, Enter: view)", curses.A_BOLD + curses.color_pair(5), 1)
+    g.addstr_rjust(win_transactions, 0, "(Up/Dn Home/End, g:row, Enter:view)", curses.A_BOLD + curses.color_pair(5), 1)
     tx.draw_transaction_rows(win_transactions, state['blocks'], blockdata['tx'], '5d', center)
     win_transactions.refresh()
 

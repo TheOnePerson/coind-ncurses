@@ -1,4 +1,4 @@
-# coind-ncurses v0.0.35
+# coind-ncurses v0.5.0
 
 For everyone who does not want to manage the BTC/BCH/BSV/BTG/LTC deamon (aka 'bitcoind') by a bloated desktop application: a python ncurses front-end for the console. Uses the JSON-RPC API.
 
@@ -23,7 +23,6 @@ For everyone who does not want to manage the BTC/BCH/BSV/BTG/LTC deamon (aka 'bi
 * View wallet transactions (txid, transaction value, cumulative balance)
 * View connected peers and chain tips
 * Network bandwidth monitor
-* Basic debug console functionality (WARNING: do not use for transactions)
 
 ## Additional features (of this version)
 
@@ -32,6 +31,7 @@ For everyone who does not want to manage the BTC/BCH/BSV/BTG/LTC deamon (aka 'bi
 * Wallet support for setting transaction fees, viewing addresses and sending coins
 * Wallet functionality can also be completely disabled (put 'disablewallet=1' in your bitcoin.conf)
 * Mempool monitor
+* Enhanced console functionality (auto-complete and build-in help)
 
 ## Installation
 
@@ -73,14 +73,55 @@ can change the row numbers.
 In **Block**, use **Shift+G** to look up a block by height, hash or timestamp.
 When no block is loaded, **g** also opens the block search.
 
+**Home** and **End** select the first and last transaction in **Mempool**,
+**Block** and the wallet transaction list. In the wallet address list they
+scroll to the first and last address. Use **j** and **k** to move one block
+back or forward and **Shift+J** and **Shift+K** to move 1,000 blocks.
+
+## Searching by Bitcoin address
+
+Press **T**, then **G**, and enter a transaction ID or a Bitcoin address.
+A 64-character hexadecimal transaction ID opens the usual transaction view.
+The address search uses only the configured Bitcoin Core node. It needs no
+wallet and never imports addresses. It is available in BTC mode with Bitcoin
+Core 29 or later and `blockfilterindex=1` enabled on the node. If the index
+is still building, the search shows its progress and starts automatically
+once it is ready. Direct transaction lookup remains available independently.
+
+The search checks the mempool once, then scans block ranges from the chain
+tip backwards using [scanblocks](https://bitcoincore.org/en/doc/30.0.0/rpc/blockchain/scanblocks/).
+[Getdescriptoractivity](https://bitcoincore.org/en/doc/30.0.0/rpc/blockchain/getdescriptoractivity/)
+verifies matches. Each transaction appears once. The net BTC column shows the
+amount received at the address minus the value of its outputs spent by that
+transaction. Green indicates an increase, red a decrease, and yellow a
+mempool transaction. Dates are local block dates. Pruned or synchronizing
+nodes can return partial results, which the status line identifies.
+
+| In the result list | Action |
+| --- | --- |
+| Up / Down, Page Up / Page Down | Select a transaction or move by page. |
+| Home / End, **g** | Go to the first, last or a numbered result. |
+| Enter | Open the selected transaction. Press Esc in the details to return to the list. |
+| Shift+G | Start a new search by address or transaction ID. |
+| R | Update the mempool and chain results while keeping the selected ID when available. |
+| Esc | Stop a running search. With results available, press Esc again to leave the list. |
+
+The scanner runs in a separate process. Cancellation discards further results
+immediately and lets the current RPC finish. The worker keeps up to three
+complete confirmed histories of up to 25,000 rows each in memory for the
+session. Refreshing rechecks the cached block hash before reusing those rows.
+Transactions confirmed after the displayed block height appear on refresh.
+
+In transaction details, **J** goes back through the last 100 successfully
+opened transactions. A failed lookup or a change of verbosity leaves the
+history intact. Press **Esc** to reopen the last results without a new scan.
+
 ## Editing commands and text fields
 
 Press **C** and then **G** to enter a console command. Use **Up** and **Down**
 to browse previous commands. Moving down past the most recent command restores
 your draft and cursor position. **Enter** runs the command and **Esc** cancels it.
 
-After you run a command, the console wraps the command and its output to fit
-the window, including long values without spaces. Resizing reflows the history.
 Outside the input field, **Up** and **Down** scroll one displayed line at a time.
 Use **Page Up** and **Page Down** to scroll by page.
 
@@ -89,8 +130,6 @@ match, Tab extends the common prefix when possible. Keep pressing Tab to cycle
 through the matches. Existing arguments stay in place. The command list comes
 from the node's `help` RPC at startup. A small built-in list is available if
 the node does not provide help.
-
-The console, block and transaction searches, and wallet fields share these keys.
 
 | Keys | Action |
 | --- | --- |
@@ -104,21 +143,6 @@ The console, block and transaction searches, and wallet fields share these keys.
 Each field starts in insert mode. Long commands scroll horizontally and are
 submitted in full. Some terminals reserve Shift+Insert for paste and Ctrl+Insert
 for copy. The editor can only handle shortcuts forwarded by the terminal.
-
-### Sending to one address with `sendall`
-
-The console accepts the recipient array as `["ADDRESS"]` or `'["ADDRESS"]'`.
-Replace `ADDRESS` with the verified receiving address. The following example
-requests a [PSBT without broadcasting](https://bitcoincore.org/en/doc/32.0.0/rpc/wallet/sendall/).
-
-```
-sendall ["ADDRESS"] 6 "economical" null {"psbt":true}
-```
-
-Here `null` leaves the fee rate unset so the options object is the fifth argument.
-Keep the returned PSBT private. It may contain signatures. **Without the PSBT
-option, the command can immediately broadcast a transaction spending all eligible
-wallet funds, less fees.** Check the selected wallet, destination and fees first.
 
 ### Private console arguments
 

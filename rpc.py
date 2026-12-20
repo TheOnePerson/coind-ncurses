@@ -226,12 +226,12 @@ def handle_request(rpc, interface_queue, s, core_version, blockcount):
     elif 'getblockhash' in s or 'getblock' in s:
         getblock(rpc, interface_queue, s.get('getblockhash', s.get('getblock')), queried=True)
     elif 'txid' in s:
-        if 'notrack' not in s:
-            interface_queue.put({'put_txid': s['txid'], 'blockhash': s.get('blockhash')})
         try:
             tx = transaction(rpc, s, core_version)
         except JSONRPCException:
             tx = {'txid': s['txid'], 'size': -1}
+        # Commit navigation only once the UI accepts the corresponding response.
+        tx['_navigation'] = s
         interface_queue.put(tx)
     elif 'listsinceblock' in s:
         args = () if core_version >= 300000 else ('', 1, True)

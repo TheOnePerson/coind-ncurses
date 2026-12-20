@@ -19,6 +19,7 @@ import global_mod as g
 import rpc
 import interface
 import config
+import address_search
 
 def interrupt_signal(signal, frame):
     s = {'stop': "Interrupt signal caught"}
@@ -74,8 +75,21 @@ if __name__ == '__main__':
 
     #debug(rpc_queue)
 
-    # main loop
-    interface.main(interface_queue, rpc_queue)
-
-    # ensure RPC thread exits cleanly
-    rpc_process.join()
+    # Long filter scans must never hold up wallet, monitor or console requests.
+    search_queue = None
+    if g.coinmode == 'BTC':
+        search_queue = multiprocessing.Queue()
+        search_process = multiprocessing.Process(target=address_search.loop,
+                                                  args=(interface_queue, search_queue, cfg))
+        search_process.daemon = True
+        search_process.start()
+    try:
+        interface.main(interface_queue, rpc_queue, search_queue)
+    finally:
+        if search_queue is not None:
+            search_queue.put(None)
+            search_process.join(timeout=2)
+            if search_process.is_alive():
+                search_process.terminate()
+                search_process.join()
+        rpc_process.join()

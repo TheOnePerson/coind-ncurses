@@ -1,9 +1,10 @@
 #!/usr/bin/env python
-import curses, binascii, time
+import curses, binascii, re, time
 
 import global_mod as g
-from getstr import UserInput
+import getstr
 import footer
+import tx_search
 
 def draw_transaction_rows(window, listing, txids, number_format, center=False):
     """Keep the selected transaction visible in a block or mempool list."""
@@ -37,6 +38,10 @@ def draw_window(state, window, rpc_queue):
     # TODO: add transaction locktime, add sequence to inputs
     window.clear()
     window.refresh()
+    if tx_search.visible(state):
+        tx_search.draw(state)
+        footer.draw_window(state, rpc_queue)
+        return
     win_header = curses.newwin(3, g.x, 0, 0)
 
     unit = g.coin_unit
@@ -73,16 +78,13 @@ def draw_window(state, window, rpc_queue):
             output_string += ("" if not len(output_string) else " / ") + "{:,d}".format(int(state['tx']['confirmations'])) + " conf"
         else:
             output_string += ("" if not len(output_string) else " / ") + "unconfirmed"
-        win_header.addstr(2, 1, output_string[:g.x - 2], curses.A_BOLD)
-
-        history_height = 0 if not 'txid_history' in state else len(state['txid_history']) - 1
-        if history_height <= 0:
-            history_msg = ""
-        else: 
-            if g.x > 79:
-                history_msg = ", J: browse back"
-            else: history_msg = ", J: go back"
-        g.addstr_rjust(win_header, 2, "(V: verbose, G: enter txid" + history_msg + ")", curses.A_BOLD, 1)
+        hint = 'V:verbose  G:find'
+        if len(state.get('txid_history', [])) > 1:
+            hint += '  J:back'
+        if state.get('address_search'):
+            hint += '  Esc:results'
+        win_header.addstr(2, 1, output_string[:g.x - len(hint) - 3], curses.A_BOLD)
+        g.addstr_rjust(win_header, 2, hint, curses.A_BOLD, 1)
 
         draw_inputs(state)
         draw_outputs(state)
@@ -91,9 +93,11 @@ def draw_window(state, window, rpc_queue):
         if rpc_queue.qsize() > 0:
             g.addstr_cjust(win_header, 0, "...waiting for transaction information being processed...", curses.A_BOLD + curses.color_pair(3))
         else:
-            win_header.addstr(0, 1, "no transaction loaded or no transaction information found.", curses.A_BOLD + curses.color_pair(3))
-            win_header.addstr(1, 1, "if you have entered one, consider running " + g.rpc_deamon + " with -txindex", curses.A_BOLD)
-            win_header.addstr(2, 1, "press 'G' to enter a txid", curses.A_BOLD)
+            win_header.addstr(0, 1, "No transaction loaded.", curses.A_BOLD)
+            target = 'a transaction ID or Bitcoin address' if state.get('search_queue') is not None else 'a transaction ID'
+            win_header.addstr(1, 1, 'Press G to enter ' + target + '.', curses.A_BOLD)
+            if state.get('address_search'):
+                win_header.addstr(2, 1, 'Esc: return to address results', curses.A_BOLD)
 
     win_header.refresh()
     footer.draw_window(state, rpc_queue)
@@ -152,15 +156,11 @@ def draw_inputs(state):
                 # strip non-ASCII characters
                 coinbase_string = ''.join([x for x in coinbase_string if 31 < ord(x) < 127])
 
-                if len(coinbase) > window_width-1:
-                    win_inputs.addstr(index+1-offset, 1, coinbase[:window_width-5] + " ...")
-                else:
-                    win_inputs.addstr(index+1-offset, 1, coinbase[:window_width-1])
-
-                if len(coinbase_string) > window_width-1:
-                    win_inputs.addstr(index+2-offset, 1, coinbase_string[:window_width-5] + " ...")
-                else:
-                    win_inputs.addstr(index+2-offset, 1, coinbase_string[:window_width-1])
+                # The second row can be the bottom line of a small terminal.
+                for y, line in enumerate((coinbase, coinbase_string), index + 1 - offset):
+                    if len(line) > window_width - 2:
+                        line = line[:window_width - 6] + " ..."
+                    win_inputs.addstr(y, 1, line)
 
     win_inputs.refresh()
 
@@ -194,21 +194,18 @@ def draw_outputs(state):
     win_outputs.refresh()
 
 def draw_input_window(state, window, rpc_queue):
-    color = curses.color_pair(1)
-    if g.testnet:
-        color = curses.color_pair(2)
-
-    UI = UserInput(window, "transaction input mode")
-    UI.addline("please enter txid:", curses.A_BOLD)
-    entered_txid = UI.getstr(64)
-    
-    if len(entered_txid) == 64: # TODO: better checking for valid txid here
-        s = {'txid': entered_txid}
-        rpc_queue.put(s)
-        UI.addmessageline("waiting for transaction (will stall here if not found)", color + curses.A_BOLD, 0)
-        state['mode'] = 'tx'
-
+    addresses = state.get('search_queue') is not None
+    target = 'Transaction ID or Bitcoin address' if addresses else 'Transaction ID'
+    value = getstr.getstr(None, state['y'] - 1, 0, prompt=' ' + target + ' (Esc cancels): ',
+                          clear_on_exit=True).strip()
+    if not value:
+        footer.draw_window(state, rpc_queue)
+        return
+    if re.fullmatch('[0-9a-fA-F]{64}', value):
+        state['show_results'] = False
+        rpc_queue.put({'txid': value.lower()})
+    elif addresses and re.fullmatch('[0-9a-zA-Z]{14,90}', value):
+        tx_search.start(state, value)
     else:
-        UI.addmessageline("This is no valid txid. Aborting.", color + curses.A_BOLD)
-        UI.clear()
-        state['mode'] = "home"
+        state['rpc_error'] = 'Invalid input. Enter a 64-digit hex txid' + (' or a Bitcoin address.' if addresses else '.')
+    draw_window(state, window, rpc_queue)

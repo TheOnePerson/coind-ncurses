@@ -37,6 +37,6 @@ def draw_transactions(state, center=False):
 
     txdata = state['mempool']['transactions']
 
-    g.addstr_rjust(win_transactions, 0, "(Up/Down: scroll, g: go to row, Enter: view, M: refresh)", curses.A_BOLD + curses.color_pair(5), 1)
+    g.addstr_rjust(win_transactions, 0, "(Up/Down Home/End, g: go to row, Enter: view, M: refresh)", curses.A_BOLD + curses.color_pair(5), 1)
     tx.draw_transaction_rows(win_transactions, state['mempool'], txdata, '6,d', center)
     win_transactions.refresh()

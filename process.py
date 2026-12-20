@@ -16,6 +16,7 @@ except ImportError:
 
 import global_mod as g
 import tx
+import tx_search
 import block
 import mempool
 import monitor
@@ -414,19 +415,25 @@ def listreceivedbyaddress(s, state, window, rpc_queue):
 def lastblocktime(s, state, window):
     state['lastblocktime'] = s['lastblocktime']
 
-def put_txid(s, state, window, rpc_queue):
-    if not 'txid_history' in state:
-        state['txid_history'] = []
-    if len(state['txid_history']) >= 100:
-        # only keep track of the last 100 txids
-        del state['txid_history'][0]
-    state['txid_history'].append({'txid': s['put_txid'], 'blockhash': s.get('blockhash')})
-
 def txid(s, state, window, rpc_queue):
+    navigation = s.get('_navigation', {})
+    search = state.get('address_search', {})
+    if 'search_id' in navigation:
+        if search.get('id') != navigation['search_id'] or search.get('opening') != s['txid']:
+            return
+        search.pop('opening')
+        if not tx_search.visible(state):
+            return
+    elif tx_search.visible(state):
+        # A previous detail request completed after a new search was started.
+        if 'tx' in state:
+            state['tx']['loaded'] = 1
+        return
     if s['size'] < 0:
         if 'tx' in state:
-            state.pop('tx')
+            state['tx']['loaded'] = 1
         if state['mode'] == 'tx':
+            state['rpc_error'] = 'Transaction unavailable. Check the txid, block data or txindex.'
             tx.draw_window(state, window, rpc_queue)
         return False
 
@@ -479,10 +486,25 @@ def txid(s, state, window, rpc_queue):
     if 'blocktime' in s or 'time' in s:
         state['tx']['time'] = s.get('blocktime', s.get('time'))
 
-    if 'blockhash' in s:
-        state['tx']['blockhash'] = s['blockhash']
+    blockhash = s.get('blockhash') or navigation.get('blockhash')
+    if blockhash:
+        state['tx']['blockhash'] = blockhash
 
     if state['mode'] == 'tx':
+        state['show_results'] = False
+        history = state.setdefault('txid_history', [])
+        if navigation.get('history_back'):
+            if len(history) > 1 and history[-2]['txid'] == s['txid']:
+                history.pop()
+                if s['txid'] in search.get('positions', {}):
+                    search['cursor'] = search['positions'][s['txid']]
+        elif not navigation.get('notrack'):
+            entry = {'txid': s['txid'], 'blockhash': blockhash}
+            if history and history[-1]['txid'] == s['txid']:
+                history[-1] = entry
+            else:
+                history.append(entry)
+                del history[:-100]
         tx.draw_window(state, window, rpc_queue)
 
 def consolecommand(s, state, window, rpc_queue):
@@ -526,7 +548,7 @@ def queue(state, window, interface_queue, rpc_queue=None):
         elif 'listreceivedbyaddress' in s: listreceivedbyaddress(s, state, window, rpc_queue)
         elif 'lastblocktime' in s: lastblocktime(s, state, window)
         elif 'txid' in s: txid(s, state, window, rpc_queue)
-        elif 'put_txid' in s: put_txid(s, state, window, rpc_queue)
+        elif 'address_result' in s: tx_search.receive(state, s)
         elif 'sendtoaddress' in s: sendtoaddress(s, state, window, rpc_queue)
         elif 'console_commands' in s: state['console']['commands'] = s['console_commands']
         elif 'consolecommand' in s: consolecommand(s, state, window, rpc_queue)

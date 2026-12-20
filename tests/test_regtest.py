@@ -9,6 +9,7 @@ import tempfile
 import time
 import unittest
 
+import address_search
 import rpc
 from anycoinrpc.authproxy import JSONRPCException
 
@@ -24,7 +25,7 @@ class Regtest(unittest.TestCase):
         args = [os.environ['BITCOIND'], '-regtest', '-datadir=' + directory.name,
                 '-server=1', '-nosettings', '-rpcbind=127.0.0.1', '-rpcport=' + str(port),
                 '-listen=0', '-connect=0', '-dnsseed=0', '-discover=0', '-listenonion=0',
-                '-printtoconsole=0', '-fallbackfee=0.0002']
+                '-printtoconsole=0', '-fallbackfee=0.0002', '-blockfilterindex=1']
         self.node = subprocess.Popen(args, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         self.addCleanup(self.stop_node)
         cookie = Path(directory.name, 'regtest', '.cookie')
@@ -39,6 +40,8 @@ class Regtest(unittest.TestCase):
                 self.assertEqual(self.client.getblockchaininfo()['chain'], 'regtest')
                 return
             except (OSError, JSONRPCException):
+                if hasattr(self, 'client'):
+                    self.client.close()
                 time.sleep(0.1)
         self.fail('Regtest node did not start')
 
@@ -50,6 +53,54 @@ class Regtest(unittest.TestCase):
             except (AttributeError, OSError, JSONRPCException):
                 self.node.terminate()
             self.node.wait(timeout=45)
+
+    def test_address_search_in_mempool_and_blocks_without_txindex(self):
+        if self.version < 290000:
+            self.skipTest('getdescriptoractivity requires Core 29 or newer')
+        node = self.client
+        node.createwallet('mining')
+        source = node.getnewaddress()
+        other = node.getnewaddress()
+        first = node.generatetoaddress(1, source)[0]
+        coinbase = node.getblock(first)['tx'][0]
+        node.generatetoaddress(100, other)
+        raw = node.createrawtransaction([{'txid': coinbase, 'vout': 0}],
+                                        {source: 20, other: 29.9999})
+        spend = node.sendrawtransaction(node.signrawtransactionwithwallet(raw)['hex'])
+
+        requests, events = multiprocessing.Queue(), multiprocessing.Queue()
+        worker = multiprocessing.Process(target=address_search.loop, args=(events, requests, self.cfg))
+        worker.start()
+        try:
+            for number in (1, 2):
+                requests.put({'id': number, 'address': source})
+                rows = []
+                while True:
+                    event = events.get(timeout=20)
+                    self.assertEqual(event['address_result'], number)
+                    self.assertFalse(event.get('error'), event)
+                    rows.extend(event.get('rows', []))
+                    if event.get('finished'):
+                        break
+                self.assertEqual([r['txid'] for r in rows], [spend, coinbase])
+                self.assertEqual([r['net'] for r in rows], [-30, 50])
+                self.assertEqual(rows[1]['blockhash'], first)
+                self.assertIn('time', rows[1])
+                if number == 1:
+                    self.assertIsNone(rows[0]['height'])
+                    mined = node.generatetoaddress(1, other)[0]
+                else:
+                    self.assertEqual(rows[0]['blockhash'], mined)
+                    self.assertEqual(rpc.transaction(node, rows[0], self.version)['txid'], spend)
+        finally:
+            requests.put(None)
+            worker.join(timeout=5)
+            if worker.is_alive():
+                worker.terminate()
+                worker.join()
+            requests.close()
+            events.close()
+        self.assertEqual(worker.exitcode, 0)
 
     def test_wallet_and_block_explorer(self):
         # Exercise the actual worker at height zero, before any wallet exists.
