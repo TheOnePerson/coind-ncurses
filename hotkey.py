@@ -171,7 +171,7 @@ def key_g(state, window, rpc_queue, shift=False):
         console.draw_input_box(state, rpc_queue)
 
 def key_r(state, window, rpc_queue):
-    if tx_search.visible(state):
+    if tx_search.visible(state) and state.get('search_queue') is not None:
         tx_search.start(state, state['address_search']['address'], refresh=True)
         tx.draw_window(state, window, rpc_queue)
     elif state['mode'] == 'wallet':
@@ -206,19 +206,33 @@ def go_to_latest_block(state, window, rpc_queue):
                 block.draw_window(state, window, rpc_queue)
 
 def key_escape(state, window, rpc_queue):
-    if state['mode'] != 'tx' or 'address_search' not in state:
+    if state['mode'] != 'tx':
         return
-    search = state['address_search']
+    search = state.get('address_search')
     if tx_search.visible(state):
         if search.get('opening'):
             search.pop('opening')
+        elif 'wallet_entry' in search:
+            tx_search.cancel(state)
+            state['show_results'] = False
+            change_mode(state, window, 'wallet', rpc_queue)
+            return
         elif search['running']:
             tx_search.cancel(state)
             state['show_results'] = bool(search['rows'])
         else:
             state['show_results'] = False
-    else:
+    elif state.get('tx_origin'):
+        # Restore the cached list directly. Its normal shortcut would reload it.
+        origin = state.pop('tx_origin')
+        tx.cancel_pending(state)
+        change_mode(state, window, origin, rpc_queue)
+        return
+    elif search:
+        tx.cancel_pending(state)
         state['show_results'] = True
+    else:
+        return
     tx.draw_window(state, window, rpc_queue)
 
 
@@ -230,25 +244,14 @@ def list_edge(state, window, rpc_queue, end=False):
             listing['cursor'] = len(rows) - 1 if end else 0
             draw(state, center=True)
     elif state['mode'] == 'wallet' and 'wallet' in state:
-        wallet.list_edge(state, end)
+        wallet.scroll(state, 1 if end else -1, edge=True)
 
 
 def scroll_down(state, window, rpc_queue):
     if state['mode'] in ('mempool', 'block') or tx_search.visible(state):
         _move_transaction(state, 1)
     elif state['mode'] == 'tx':
-        if 'tx' in state:
-            window_height = (state['y'] - 4) // 2
-            if state['tx']['cursor'] < (len(state['tx']['vin']) - 1) and state['tx']['mode'] == 'inputs':
-                state['tx']['cursor'] += 1
-
-                if (state['tx']['cursor'] - state['tx']['offset']) > window_height-2:
-                    state['tx']['offset'] += 1
-                tx.draw_inputs(state)
-
-            elif state['tx']['out_offset'] < (len(state['tx']['vout_string']) - (window_height-1)) and state['tx']['mode'] == 'outputs':
-                state['tx']['out_offset'] += 1
-                tx.draw_outputs(state)
+        tx.scroll(state, 1)
 
     elif state['mode'] == "peers":
         if 'peerinfo' in state and 'peerinfo_offset' in state:
@@ -265,18 +268,7 @@ def scroll_down(state, window, rpc_queue):
                 forks.draw_tips(state)
 
     elif state['mode'] == "wallet":
-        if 'wallet' in state:
-            window_height = g.viewport_heigth
-            if state['wallet']['mode'] == 'tx':
-                if 'transactions' in state['wallet']:
-                    if state['wallet']['cursor'] < (len(state['wallet']['transactions']) - 1):
-                        state['wallet']['cursor'] += 1
-                        wallet.draw_transactions(state)
-            elif state['wallet']['mode'] == 'addresses':
-                if 'addresses' in state['wallet']:
-                    if len(state['wallet']['addresses']) * 4 - state['wallet']['offset'] > window_height - 1:
-                        state['wallet']['offset'] += 1
-                        wallet.draw_addresses(state)
+        wallet.scroll(state, 1)
 
     elif state['mode'] == "console":
         if state['console']['offset'] > 0:
@@ -287,16 +279,7 @@ def scroll_up(state, window, rpc_queue):
     if state['mode'] in ('mempool', 'block') or tx_search.visible(state):
         _move_transaction(state, -1)
     elif state['mode'] == 'tx':
-        if 'tx' in state:
-            if state['tx']['cursor'] > 0 and state['tx']['mode'] == 'inputs':
-                if (state['tx']['cursor'] - state['tx']['offset']) == 0:
-                    state['tx']['offset'] -= 1
-                state['tx']['cursor'] -= 1
-                tx.draw_inputs(state)
-
-            if state['tx']['out_offset'] > 0 and state['tx']['mode'] == 'outputs':
-                state['tx']['out_offset'] -= 1
-                tx.draw_outputs(state)
+        tx.scroll(state, -1)
 
     elif state['mode'] == "peers":
         if 'peerinfo' in state and 'peerinfo_offset' in state:
@@ -311,15 +294,7 @@ def scroll_up(state, window, rpc_queue):
                 forks.draw_tips(state)
 
     elif state['mode'] == "wallet":
-        if 'wallet' in state:
-            if state['wallet']['mode'] == 'tx':
-                if state['wallet']['cursor'] > 0:
-                    state['wallet']['cursor'] -= 1
-                    wallet.draw_transactions(state)
-            elif state['wallet']['mode'] == 'addresses':
-                if state['wallet']['offset'] > 0:
-                    state['wallet']['offset'] -= 1
-                    wallet.draw_addresses(state)
+        wallet.scroll(state, -1)
 
     elif state['mode'] == "console":
         state['console']['offset'] += 1
@@ -333,6 +308,10 @@ def scroll_up_page(state, window, rpc_queue):
 
     elif state['mode'] in ('mempool', 'block') or tx_search.visible(state):
         _move_transaction(state, -1, page=True)
+    elif state['mode'] == 'wallet':
+        wallet.scroll(state, -1, page=True)
+    elif state['mode'] == 'tx':
+        tx.scroll(state, -1, page=True)
 
 def scroll_down_page(state, window, rpc_queue):
     if state['mode'] == "console":
@@ -345,6 +324,10 @@ def scroll_down_page(state, window, rpc_queue):
 
     elif state['mode'] in ('mempool', 'block') or tx_search.visible(state):
         _move_transaction(state, 1, page=True)
+    elif state['mode'] == 'wallet':
+        wallet.scroll(state, 1, page=True)
+    elif state['mode'] == 'tx':
+        tx.scroll(state, 1, page=True)
 
 def toggle_submode(state, window, rpc_queue):
     if state['mode'] == 'tx' and not tx_search.visible(state):
@@ -366,44 +349,44 @@ def load_transaction(state, window, rpc_queue):
                            'search_id': search['id']})
             tx_search.draw(state)
         return
-    if state['mode'] in ('block', 'mempool', 'wallet'):
-        state['show_results'] = False
     if state['mode'] == 'tx':
-        if 'tx' in state:
-            if 'txid' in state['tx']['vin'][ state['tx']['cursor'] ]:
-                if state['tx']['loaded']:
-                    state['tx']['loaded'] = 0
-                    s = {'txid': state['tx']['vin'][ state['tx']['cursor'] ]['txid']}
-                    rpc_queue.put(s)
-                    footer.draw_window(state, rpc_queue)
+        detail = state.get('tx', {})
+        if detail.get('mode') == 'inputs' and detail.get('loaded') and detail.get('vin'):
+            source = detail['vin'][detail['cursor']]
+            if 'txid' in source:
+                detail['loaded'] = 0
+                tx.request(state, rpc_queue, {'txid': source['txid']})
+                footer.draw_window(state, rpc_queue)
+        return
 
-    elif state['mode'] == "mempool":
-        if 'mempool' in state:
-            if state['mempool'].get('transactions'):
-                s = {'txid': state['mempool']['transactions'][ int(state['mempool']['cursor']) ]}
-                rpc_queue.put(s)
-                state['mode'] = 'tx'
-                change_mode(state, window, state['mode'], rpc_queue)
+    if state['mode'] == 'wallet':
+        data = state.get('wallet', {})
+        if data.get('mode') == 'addresses' and data.get('addresses'):
+            entry = data['addresses'][data['cursor']]
+            tx_search.start(state, entry['address'], wallet_entry=entry)
+            change_mode(state, window, 'tx', rpc_queue)
+            return
+        if data.get('mode') != 'tx' or not data.get('transactions'):
+            return
+        entry = data['transactions'][data['cursor']]
+        request = {'txid': entry['txid'], 'blockhash': entry.get('blockhash')}
+    elif state['mode'] in ('block', 'mempool'):
+        listing, txids, _ = _transaction_list(state)
+        if not txids:
+            return
+        request = {'txid': txids[listing['cursor']]}
+        if state['mode'] == 'block':
+            if not listing.get('browse_height'):  # Block zero is not indexed.
+                return
+            request['blockhash'] = listing[str(listing['browse_height'])]['hash']
+    else:
+        return
 
-    elif state['mode'] == "block":
-        if 'blocks' in state:
-            if state['blocks'].get('browse_height', 0) > 0: # block 0 is not indexed
-                height = str(state['blocks']['browse_height'])
-                if state['blocks'].get(height, {}).get('tx'):
-                    blockdata = state['blocks'][height]
-                    s = {'txid': blockdata['tx'][state['blocks']['cursor']], 'blockhash': blockdata['hash']}
-                    rpc_queue.put(s)
-                    state['mode'] = 'tx'
-                    change_mode(state, window, state['mode'], rpc_queue)
+    state['tx_origin'] = state['mode']
+    state['show_results'] = False
+    tx.request(state, rpc_queue, request)
+    change_mode(state, window, 'tx', rpc_queue)
 
-    elif state['mode'] == "wallet":
-        if 'wallet' in state:
-            if state['wallet'].get('transactions') and state['wallet']['mode'] == 'tx':
-                entry = state['wallet']['transactions'][state['wallet']['cursor']]
-                s = {'txid': entry['txid'], 'blockhash': entry.get('blockhash')}
-                rpc_queue.put(s)
-                state['mode'] = 'tx'
-                change_mode(state, window, state['mode'], rpc_queue)
 
 def toggle_verbose_mode(state, window, rpc_queue):
     if state['mode'] == 'tx' and not tx_search.visible(state):
@@ -415,7 +398,7 @@ def toggle_verbose_mode(state, window, rpc_queue):
                     s = {'txid': state['tx']['txid'], 'notrack': 1,
                          'verbose': not state['tx']['verbose'], 'blockhash': state['tx'].get('blockhash')}
 
-                    rpc_queue.put(s)
+                    tx.request(state, rpc_queue, s)
                     footer.draw_window(state, rpc_queue)
 
     elif state['mode'] == "wallet":
@@ -445,7 +428,7 @@ def key_j(state, window, rpc_queue, step=1):
     elif state['mode'] == 'tx' and not tx_search.visible(state):
         if len(state.get('txid_history', [])) > 1 and state.get('tx', {}).get('loaded'):
             state['tx']['loaded'] = 0
-            rpc_queue.put(dict(state['txid_history'][-2], history_back=True))
+            tx.request(state, rpc_queue, dict(state['txid_history'][-2], history_back=True))
             footer.draw_window(state, rpc_queue)
 
 

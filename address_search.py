@@ -108,18 +108,20 @@ def scan(node, address, emit, check_cancel, cache):
     if reused:
         emit(rows=reused)
         confirmed.extend(reused)
+    complete = False
     if chain.get('pruned') and chain.get('pruneheight', 0):
         status = 'Partial history from block {:,} (pruned node)'.format(start)
     elif chain.get('initialblockdownload'):
         status = 'Partial history through {:,} (node syncing)'.format(tip)
     else:
+        complete = True
         status = 'Complete through block {:,}'.format(tip)
         if len(confirmed) <= CACHE_ROWS:
             cache[key] = (tip, chain['bestblockhash'], confirmed)
             cache.move_to_end(key)
             if len(cache) > CACHE_SIZE:
                 cache.popitem(last=False)
-    emit(status=status, finished=True)
+    emit(status=status, finished=True, complete=complete)
 
 
 def loop(events, requests, cfg):

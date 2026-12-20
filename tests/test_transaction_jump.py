@@ -19,7 +19,9 @@ class TransactionJumpTests(unittest.TestCase):
         self.screen = Mock()
         self.out = Queue()
         self.windows = {}
+        self.keys = iter(())
         self.state = dict(interface.init_state(), x=79, y=11, testnet=False)
+        self.screen.getmaxyx.return_value = (11, 79)
         self.ids = ['%064x' % i for i in range(2500)]
         self.state['blocks'].update(browse_height=42, loaded=1)
         self.state['blocks']['42'] = dict(tx=self.ids, hash='block42', size=500000,
@@ -175,19 +177,246 @@ class TransactionJumpTests(unittest.TestCase):
             self.state['wallet'] = data
             self.press(curses.KEY_END)
             self.assertEqual((data['cursor'], data['offset']), (9, len(lines) - 5))
-            self.windows[4].addstr.assert_any_call(5, 1, lines[-1], ANY)
+            self.windows[4].addstr.assert_any_call(5, 3, lines[-1], ANY)
             self.press(curses.KEY_HOME)
             self.assertEqual((data['cursor'], data['offset']), (0, 0))
-            self.windows[4].addstr.assert_any_call(1, 1, lines[0], ANY)
+            self.windows[4].addstr.assert_any_call(1, 3, lines[0], ANY)
         data.update(mode='addresses', addresses_view_string=lines[:40], addresses_view_colorpair=[0] * 40)
         self.press(curses.KEY_END)
         self.assertEqual(data['offset'], 35)
-        self.windows[4].addstr.assert_any_call(5, 1, lines[39], ANY)
+        self.windows[4].addstr.assert_any_call(5, 3, lines[39], ANY)
         self.press(curses.KEY_HOME)
         self.assertEqual(data['offset'], 0)
         data.update(addresses_view_string=[])
         self.press(curses.KEY_END)
         self.assertEqual(data['offset'], 0)
+
+    def assert_wallet_arrows(self, above, below):
+        calls = [c.args for c in self.windows[4].addstr.call_args_list]
+        self.assertEqual((1, 1, '^') in calls, above)
+        self.assertEqual((self.state['y'] - 6, 1, 'v') in calls, below)
+
+    def test_self_transfer_opens_original_tx_and_narrow_header_preserves_balance(self):
+        self.state.update(mode='wallet', balance=Decimal('2'), unconfirmedbalance=Decimal('0.01'))
+        self.screen.getmaxyx.return_value = (g.y, g.x)
+        entry = dict(txid=self.ids[1], time=1, category='receive', amount=2,
+                     confirmations=1, address='own', vout=1, blockhash='block42')
+        rows = [entry, dict(entry, category='send', amount=-2, fee=Decimal('-0.00001'))]
+        process.listsinceblock({'listsinceblock': {'transactions': rows}}, self.state, self.screen, self.out)
+        header = [c.args for c in self.screen.addstr.call_args_list if c.args[0] == 0]
+        balance, hint = header
+        self.assertIn('(+0.01000000 unconf)', balance[2])
+        self.assertLess(balance[1] + len(balance[2]), hint[1])
+        self.assertIn('W:', hint[2])
+        self.assert_wallet_arrows(False, False)
+        self.press(curses.KEY_NPAGE)
+        self.press('\n')
+        self.assertEqual(self.out.get_nowait(), {'txid': entry['txid'], 'blockhash': 'block42'})
+
+    def test_wallet_paging_moves_complete_transactions_and_keeps_selection(self):
+        self.state.update(mode='wallet', y=24)
+        g.y = 24
+        self.screen.getmaxyx.return_value = (g.y, g.x)
+        rows = [dict(txid=txid, time=i, category='receive', amount=1,
+                     confirmations=100 - i, blockhash='block' + str(i))
+                for i, txid in enumerate(self.ids[:19])]
+        process.listsinceblock({'listsinceblock': {'transactions': rows}}, self.state, self.screen, self.out)
+        data = self.state['wallet']
+        self.assert_wallet_arrows(False, True)
+        self.press(curses.KEY_NPAGE)
+        self.assertEqual((data['cursor'], data['offset']), (4, 16))
+        self.windows[4].addstr.assert_any_call(2, 1, '>', ANY)
+        self.assert_wallet_arrows(True, True)
+        self.press(curses.KEY_PPAGE)
+        self.assertEqual((data['cursor'], data['offset']), (0, 0))
+        self.press(curses.KEY_NPAGE)
+        self.press('v')
+        events = Queue()
+        rpc.handle_request(Mock(), events, self.out.get_nowait(), 320100, 1)
+        process.queue(self.state, self.screen, events, self.out)
+        self.assertEqual((data['verbose'], data['cursor'], data['offset']), (1, 4, 20))
+        self.press(curses.KEY_NPAGE)
+        self.assertEqual((data['cursor'], data['offset']), (7, 35))
+        self.assert_wallet_arrows(True, True)
+        for _ in range(5):
+            self.press(curses.KEY_NPAGE)
+        self.assertEqual((data['cursor'], data['offset']), (18, 77))
+        self.assert_wallet_arrows(True, False)
+        self.press(curses.KEY_PPAGE)
+        self.assertEqual(data['cursor'], 15)
+        self.press('\n')
+        self.assertEqual(self.out.get_nowait(), {'txid': self.ids[3], 'blockhash': 'block3'})
+
+    def test_wallet_paging_addresses_and_empty_views_at_minimum_size(self):
+        self.state['mode'] = 'wallet'
+        data = dict(mode='addresses', addresses_view_string=['row'] * 20,
+                    addresses_view_colorpair=[0] * 20, cursor=0, offset=0)
+        self.state['wallet'] = data
+        self.press(curses.KEY_NPAGE)
+        self.assertEqual((data['cursor'], data['offset']), (1, 4))
+        self.assert_wallet_arrows(True, True)
+        self.press(curses.KEY_UP)
+        self.assertEqual((data['cursor'], data['offset']), (0, 0))
+        self.press(curses.KEY_PPAGE)
+        self.assertEqual(data['offset'], 0)
+        self.assert_wallet_arrows(False, True)
+        for _ in range(5):
+            self.press(curses.KEY_NPAGE)
+        self.assertEqual(data['offset'], 15)
+        self.assert_wallet_arrows(True, False)
+        data.update(mode='tx', transactions=[], cursor=0, offset=0)
+        self.press(curses.KEY_NPAGE)
+        self.press(curses.KEY_PPAGE)
+        self.assertEqual((data['cursor'], data['offset']), (0, 0))
+
+    def test_escape_from_block_and_mempool_ignores_an_unrelated_search(self):
+        self.search()
+        for mode in ('block', 'mempool'):
+            with self.subTest(mode=mode):
+                self.state['mode'] = mode
+                self.press('g', '1250\n')
+                listing = self.state['blocks' if mode == 'block' else 'mempool']
+                position = listing['cursor'], listing['offset']
+                self.press('\n')
+                self.answer()
+                self.press('\n')  # Follow a previous output.
+                self.answer()
+                self.press(27)
+                self.assertEqual(self.state['mode'], mode)
+                self.assertEqual(position, (listing['cursor'], listing['offset']))
+                self.assert_selected(1250)
+                self.assertTrue(self.out.empty())
+
+    def test_paging_detail_panes_keeps_every_row_readable_and_opens_selected_input(self):
+        self.state.update(mode='tx', x=79, y=11)
+        result = dict(txid='original', size=1000,
+                      vin=[dict(txid=txid, vout=i) for i, txid in enumerate(self.ids[:9])],
+                      vout=[dict(n=i, value=1, scriptPubKey=dict(address='bc1p' + 'x' * 58))
+                            for i in range(7)])
+        process.txid(result, self.state, self.screen, self.out)
+        detail = self.state['tx']
+        self.press(curses.KEY_NPAGE)
+        self.assertEqual((detail['cursor'], detail['offset']), (2, 2))
+        win = self.windows[3]
+        win.addstr.assert_any_call(1, 1, '^')
+        win.addstr.assert_any_call(2, 1, 'v')
+        win.addstr.assert_any_call(1, 3, self.ids[2] + ':002')
+        win.addstr.assert_any_call(2, 3, self.ids[3] + ':003')
+        self.press(curses.KEY_PPAGE)
+        self.assertEqual((detail['cursor'], detail['offset']), (0, 0))
+        for _ in range(6):
+            self.press(curses.KEY_NPAGE)
+        self.assertEqual((detail['cursor'], detail['offset']), (8, 7))
+        self.press('\t')
+        self.assertEqual(detail['mode'], 'outputs')
+        self.assertGreater(len(detail['vout_string']), len(result['vout']))
+        self.press(curses.KEY_NPAGE)
+        self.assertEqual(detail['out_offset'], 2)
+        self.windows[6].addstr.assert_any_call(1, 3, detail['vout_string'][2], ANY)
+        self.windows[6].addstr.assert_any_call(2, 3, detail['vout_string'][3], ANY)
+        self.press('\n')
+        self.assertTrue(self.out.empty())
+        self.press(curses.KEY_PPAGE)
+        self.assertEqual(detail['out_offset'], 0)
+        for _ in range(10):
+            self.press(curses.KEY_NPAGE)
+        self.assertEqual(detail['out_offset'], len(detail['vout_string']) - 2)
+        self.state.update(x=130, y=24)
+        g.x, g.y = 130, 24
+        process.resize({}, self.state, self.screen, self.out)
+        self.assertEqual((detail['out_offset'], len(detail['vout_string'])), (0, 7))
+        self.assertEqual(detail['cursor'], 8)
+        self.press('\t')
+        self.press('\n')
+        self.assertEqual(self.out.get_nowait(), {'txid': self.ids[8]})
+
+    def test_escape_before_reply_does_not_open_a_cancelled_transaction(self):
+        self.state['mode'] = 'mempool'
+        self.press('g', '236\n')
+        self.press('\n')
+        self.press(27)
+        self.assert_selected(236)
+        self.press(curses.KEY_DOWN)
+        self.press('\n')
+        self.answer()
+        self.assertNotIn('tx', self.state)
+        self.answer()
+        self.assertEqual(self.state['tx']['txid'], self.ids[236])
+        self.assertEqual(len(self.state['txid_history']), 1)
+
+    def test_escape_restores_wallet_transaction_without_reloading(self):
+        self.state['mode'] = 'wallet'
+        rows = [dict(txid=txid, time=i, category='receive', amount=1, confirmations=25 - i)
+                for i, txid in enumerate(self.ids[:20])]
+        process.listsinceblock({'listsinceblock': dict(transactions=rows, verbose=1)},
+                               self.state, self.screen, self.out)
+        self.press(curses.KEY_END)
+        self.press(curses.KEY_PPAGE)
+        data = self.state['wallet']
+        position = data['cursor'], data['offset']
+        self.press('\n')
+        self.answer()
+        self.press(27)
+        self.assertEqual((self.state['mode'], data['mode']), ('wallet', 'tx'))
+        self.assertEqual(position, (data['cursor'], data['offset']))
+        self.assertTrue(self.out.empty())
+
+    def wallet_addresses(self):
+        self.state.update(mode='wallet', wallet={'mode': 'tx'}, search_queue=Queue())
+        addresses = [dict(address='bc1q' + str(i).zfill(38), confirmations=i + 1, amount=1,
+                          amount_out=0, txids=[txid], activity=[
+                              dict(txid=txid, height=i + 10, blockhash='block' + str(i), net=Decimal(1))])
+                     for i, txid in enumerate(self.ids[:20])]
+        process.listreceivedbyaddress({'listreceivedbyaddress': addresses}, self.state, self.screen, self.out)
+        return self.state['wallet']
+
+    def test_wallet_address_to_history_to_detail_and_back_twice(self):
+        data = self.wallet_addresses()
+        self.press(curses.KEY_END)
+        self.press(curses.KEY_UP)
+        self.press(curses.KEY_PPAGE)
+        pos = data['cursor'], data['offset']
+        self.assertEqual(pos[0], 17)
+        self.press('\n')
+        self.assertTrue(tx_search.visible(self.state))
+        request = self.state['search_queue'].get_nowait()
+        self.assertEqual(request['address'], data['addresses'][17]['address'])
+        search = self.state['address_search']
+        self.assertEqual(search['rows'][0]['txid'], self.ids[17])
+        self.press('\n')
+        self.assertEqual(self.answer()['blockhash'], 'block17')
+        self.assertEqual(self.state['txid_history'][-1]['txid'], self.ids[17])
+        # A mempool match arrives while the selected wallet tx is open.
+        extra = dict(txid=self.ids[25], height=None, blockhash=None, net=Decimal(-1))
+        tx_search.receive(self.state, dict(address_result=request['id'], rows=[extra]))
+        self.press(27)
+        self.assertTrue(tx_search.visible(self.state))
+        self.assertEqual(search['rows'][search['cursor']]['txid'], self.ids[17])
+        self.press(27)
+        self.assertEqual(self.state['search_queue'].get_nowait(), {'cancel': request['id']})
+        self.assertEqual((self.state['mode'], data['mode']), ('wallet', 'addresses'))
+        self.assertEqual((data['cursor'], data['offset']), pos)
+        self.assertTrue(self.out.empty())
+        tx_search.receive(self.state, dict(address_result=request['id'], rows=[extra], finished=True))
+        self.assertEqual(self.state['mode'], 'wallet')
+
+    def test_wallet_history_without_search_worker_and_empty_list(self):
+        data = self.wallet_addresses()
+        self.state['search_queue'] = None
+        self.press(curses.KEY_DOWN)
+        self.press('\n')
+        self.assertTrue(tx_search.visible(self.state))
+        search = self.state['address_search']
+        self.assertFalse(search['running'])
+        self.assertEqual(search['rows'][0]['txid'], self.ids[1])
+        self.press('r')
+        self.press(27)
+        self.assertEqual(self.state['mode'], 'wallet')
+        process.listreceivedbyaddress({'listreceivedbyaddress': []}, self.state, self.screen, self.out)
+        self.press('\n')
+        self.assertEqual(data['addresses'], [])
+        self.assertEqual(self.state['mode'], 'wallet')
+        self.assertTrue(self.out.empty())
 
     def search(self):
         self.state.update(mode='tx', search_queue=Queue())

@@ -16,6 +16,7 @@ except ImportError:  # Python 2
 from anycoinrpc.authproxy import AuthServiceProxy, JSONRPCException
 from console_commands import command_names, prepare_request, rpc_arguments
 import global_mod as g
+import wallet_history
 
 
 def init(interface_queue, cfg):
@@ -210,7 +211,48 @@ def console_command(rpc, command, secrets=None):
     return result
 
 
-def handle_request(rpc, interface_queue, s, core_version, blockcount):
+def wallet_entries(rpc, core_version, include_change=False):
+    if include_change and core_version >= 250000:
+        if core_version < 300000:
+            return rpc.listsinceblock(include_watchonly=True, include_change=True)
+        return rpc.listsinceblock(include_change=True)
+    args = () if core_version >= 300000 else ('', 1, True)
+    return rpc.listsinceblock(*args)
+
+
+def wallet_details(rpc, txids, core_version, cache=None):
+    """Cache only immutable outpoints and output counts, never wallet balances."""
+    if cache is None:
+        cache = {}
+    missing = list(txids.difference(cache))
+    for start in range(0, len(missing), 32):
+        batch = missing[start:start + 32]
+        if core_version >= 210000:
+            try:
+                # The wallet can decode its own transactions even without txindex.
+                results = rpc.batch_([['gettransaction', txid, None, True] for txid in batch])
+                for result in results:
+                    decoded = result['decoded']
+                    cache[result['txid']] = _wallet_io(decoded)
+                continue
+            except JSONRPCException:
+                # A single unavailable transaction can fail the entire batch.
+                pass
+        for txid in batch:
+            try:
+                tx = rpc.gettransaction(txid)
+                cache[txid] = _wallet_io(rpc.decoderawtransaction(tx['hex']))
+            except JSONRPCException:
+                continue
+    return {txid: cache.get(txid) for txid in txids}
+
+
+def _wallet_io(decoded):
+    inputs = tuple((vin['txid'], vin['vout']) for vin in decoded['vin'] if 'txid' in vin)
+    return inputs, len(decoded['vout'])
+
+
+def handle_request(rpc, interface_queue, s, core_version, blockcount, wallet_cache=None):
     if not isinstance(s, dict):
         s = {s: True}
     if 'consolecommand' in s:
@@ -234,11 +276,23 @@ def handle_request(rpc, interface_queue, s, core_version, blockcount):
         tx['_navigation'] = s
         interface_queue.put(tx)
     elif 'listsinceblock' in s:
-        args = () if core_version >= 300000 else ('', 1, True)
-        interface_queue.put({'listsinceblock': rpc.listsinceblock(*args)})
+        history = wallet_entries(rpc, core_version)
+        entries = history['transactions']
+        sends = {e['txid'] for e in entries if e['category'] == 'send'}
+        receives = {e['txid'] for e in entries if e['category'] == 'receive'}
+        candidates = sends & receives
+        details = wallet_details(rpc, candidates, core_version, wallet_cache)
+        history['counts'] = {txid: (len(io[0]), io[1]) for txid, io in details.items() if io}
+        interface_queue.put({'listsinceblock': history})
     elif 'listreceivedbyaddress' in s:
         args = (0, True) if core_version >= 300000 else (0, True, True)
-        interface_queue.put({'listreceivedbyaddress': rpc.listreceivedbyaddress(*args)})
+        addresses = rpc.listreceivedbyaddress(*args)
+        if addresses:
+            entries = wallet_entries(rpc, core_version, include_change=True)['transactions']
+            sends = {e['txid'] for e in entries if e['category'] == 'send' and wallet_history.active(e)}
+            details = wallet_details(rpc, sends, core_version, wallet_cache)
+            addresses = wallet_history.address_totals(addresses, entries, details)
+        interface_queue.put({'listreceivedbyaddress': addresses})
     elif 'importaddress' in s:
         result = import_address(rpc, s['importaddress'], core_version)
         interface_queue.put({'importaddress': result})
@@ -302,6 +356,7 @@ def loop(interface_queue, rpc_queue, cfg, coinmode=None):
 
         height = None
         next_update = 0
+        wallet_cache = {}
         while True:
             if time.time() >= next_update:
                 height = update(rpc, interface_queue, core_version, height, wallet_enabled)
@@ -313,7 +368,7 @@ def loop(interface_queue, rpc_queue, cfg, coinmode=None):
             if 'stop' in request:
                 return
             try:
-                handle_request(rpc, interface_queue, request, core_version, height)
+                handle_request(rpc, interface_queue, request, core_version, height, wallet_cache)
             except JSONRPCException as error:
                 interface_queue.put({'rpc_error': str(error)})
             finally:

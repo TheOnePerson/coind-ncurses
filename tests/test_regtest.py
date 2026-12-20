@@ -8,8 +8,12 @@ import subprocess
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 import address_search
+import global_mod as g
+import interface
+import process
 import rpc
 from anycoinrpc.authproxy import JSONRPCException
 
@@ -101,6 +105,72 @@ class Regtest(unittest.TestCase):
             requests.close()
             events.close()
         self.assertEqual(worker.exitcode, 0)
+
+    def test_sendall_to_own_address_before_and_after_confirmation(self):
+        if self.version < 240000:
+            self.skipTest('sendall requires Core 24 or newer')
+        node = self.client
+        node.createwallet('miner')
+        mining = node.getnewaddress()
+        node.generatetoaddress(102, mining)
+        node.createwallet('receiver')
+        miner = rpc.init(None, dict(self.cfg, rpcwallet='miner'))
+        receiver = rpc.init(None, dict(self.cfg, rpcwallet='receiver'))
+        self.addCleanup(miner.close)
+        self.addCleanup(receiver.close)
+        a, b, destination = [receiver.getnewaddress(label) for label in ('A', 'B', 'New')]
+        funding = miner.sendmany('', {a: 1, b: 2})
+        miner.generatetoaddress(1, mining)
+        txid = receiver.sendall([destination], 6, 'economical')['txid']
+        fee = receiver.gettransaction(txid)['fee']
+        self.assertLess(fee, 0)
+        cache, events = {}, Queue()
+        state = interface.init_state()
+        for confirmations in (0, 1):
+            if confirmations:
+                miner.generatetoaddress(1, mining)
+            for request in ('listsinceblock', 'listreceivedbyaddress'):
+                rpc.handle_request(receiver, events, request, self.version, 0, cache)
+            with patch.multiple(g, coin_unit='BTC', x=79):
+                process.queue(state, None, events)
+            data = state['wallet']
+            transfer, = [e for e in data['transactions'] if e['txid'] == txid]
+            self.assertEqual(transfer['category'], 'self-transfer')
+            self.assertEqual(transfer['counts'], (2, 1))
+            self.assertEqual(transfer['confirmations'], confirmations)
+            self.assertEqual(transfer['delta'], fee)
+            self.assertEqual(transfer['moved'], 3 + fee)
+            self.assertEqual(transfer['cumulative_balance'], 3 + fee)
+            self.assertEqual(transfer['address'], destination)
+            balances = {e['address']: e['amount'] - e['amount_out'] for e in data['addresses']}
+            self.assertEqual(balances, {a: 0, b: 0, destination: 3 + fee})
+            self.assertEqual(sum(balances.values()), receiver.getbalance('*', 0))
+            history = {e['address']: e['activity'] for e in data['addresses']}
+            self.assertEqual([(r['txid'], r['net']) for r in history[a]], [(txid, -1), (funding, 1)])
+            self.assertEqual(history[a][0]['confirmations'], confirmations)
+            self.assertEqual(history[b][0]['net'], -2)
+            self.assertEqual(history[destination][0]['net'], 3 + fee)
+
+        # Two own destinations plus change. The change is an output, but not
+        # part of the explicit transfer amount. The fee still applies only once.
+        split = receiver.sendmany('', {a: 0.25, b: 0.75})
+        split_fee = receiver.gettransaction(split)['fee']
+        for request in ('listsinceblock', 'listreceivedbyaddress'):
+            rpc.handle_request(receiver, events, request, self.version, 0, cache)
+        with patch.multiple(g, coin_unit='BTC', x=79):
+            process.queue(state, None, events)
+        data = state['wallet']
+        transfer, = [e for e in data['transactions'] if e['txid'] == split]
+        self.assertEqual(transfer['counts'], (1, 3))
+        self.assertEqual(transfer['moved'], 1)
+        self.assertEqual(transfer['delta'], split_fee)
+        self.assertEqual(transfer['cumulative_balance'], 3 + fee + split_fee)
+        balances = {e['address']: e['amount'] - e['amount_out'] for e in data['addresses']}
+        self.assertEqual((balances[a], balances[b], balances[destination]), (0.25, 0.75, 0))
+        history = {e['address']: e['activity'] for e in data['addresses']}
+        self.assertEqual([(r['txid'], r['net']) for r in history[a]],
+                         [(split, 0.25), (txid, -1), (funding, 1)])
+        self.assertEqual(history[destination][0]['net'], -(3 + fee))
 
     def test_wallet_and_block_explorer(self):
         # Exercise the actual worker at height zero, before any wallet exists.

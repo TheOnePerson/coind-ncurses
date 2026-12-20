@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-import textwrap, time
+import time
 import unicodedata
 #from multiprocessing import Queue
 import sys
@@ -22,6 +22,7 @@ import mempool
 import monitor
 import peers
 import wallet
+import wallet_history
 import splash
 import console
 import net
@@ -47,6 +48,11 @@ def resize(s, state, window, rpc_queue):
     elif state['mode'] == 'peers':
         peers.draw_window(state, window, rpc_queue)
     elif state['mode'] == 'wallet':
+        data = state.get('wallet', {})
+        if data.get('mode') == 'tx':
+            wallet_transaction_lines(state)
+        elif data.get('mode') == 'addresses' and 'addresses' in data:
+            wallet_address_lines(state)
         wallet.draw_window(state, window, rpc_queue)
     elif state['mode'] == 'home':
         monitor.draw_window(state, window, rpc_queue)
@@ -228,189 +234,150 @@ def backupwallet(s, state, window, rpc_queue):
             rpc_queue.put('listsinceblock')
 
 def wallet_toggle_tx(s, state, window, rpc_queue):
-    if state['mode'] == "wallet":
-        if state['wallet']['mode'] == 'tx':
-            state['wallet']['verbose'] = 1 - state['wallet']['verbose']
-            listsinceblock(s, state, window, rpc_queue, False)
+    data = state.get('wallet', {})
+    if state['mode'] == 'wallet' and data.get('mode') == 'tx':
+        # Keep the same transaction selected when its comment line is toggled.
+        old_height = 4 + data['verbose']
+        data['verbose'] = 1 - data['verbose']
+        data['offset'] = data['offset'] * (4 + data['verbose']) // old_height
+        wallet_transaction_lines(state)
+        wallet.draw_transactions(state)
+
 
 def watch_only(entry, state):
     # Descriptor wallets have one key policy for the whole wallet.
     return entry.get('involvesWatchonly') or state.get('walletinfo', {}).get('private_keys_enabled') is False
 
 
-def listsinceblock(s, state, window, rpc_queue, reload = True):
-    if reload:
-        state['wallet'] = s['listsinceblock']
-    state['wallet']['cursor'] = 0
-    state['wallet']['offset'] = 0
-    if not 'verbose' in state['wallet']:
-        state['wallet']['verbose'] = 0
-
-    state['wallet']['view_string'] = []
-    state['wallet']['view_colorpair'] = []
-    state['wallet']['csv_data'] = []
-    state['wallet']['spendings'] = {}
-    state['wallet']['mode'] = 'tx'
-
-    state['wallet']['transactions'].sort(key=lambda entry: entry['category'], reverse=True)
-
-    # add cumulative balance field to transactions once ordered by time
-    state['wallet']['transactions'].sort(key=lambda entry: entry['time'])
-    state['wallet']['transactions'].sort(key=lambda entry: entry['confirmations'], reverse=True)
-    cumulative_balance = 0
-    nonce = 0 # ensures a definitive ordering of transactions for cumulative balance
-    for entry in state['wallet']['transactions']:
-        entry['nonce'] = nonce
-        nonce += 1
-        if 'amount' in entry:
-            if 'fee' in entry:
-                cumulative_balance += entry['fee']
-            cumulative_balance += entry['amount']
-            entry['cumulative_balance'] = cumulative_balance
-            # store csv data to state
-            csv = {}
-            csv['Confirmed'] = 'true' if int(entry['confirmations']) > 0 else 'false'
-            csv['Date'] =  time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(entry['time']))
-            csv['Type'] = entry['category']
-            if 'label' in entry:
-                csv['Label'] = entry['label']
-            else:
-                csv['Label'] = u''
-            csv['Address'] = entry.get('address', '')
-            csv['Amount'] = entry['amount']
-            csv['ID'] = entry['txid']
-            state['wallet']['csv_data'].append(csv)
-
-    state['wallet']['transactions'].sort(key=lambda entry: entry['nonce'], reverse=True)
-
-    unit = g.coin_unit
-    if 'testnet' in state:
-        if state['testnet']:
-            unit = g.coin_unit_test
-
-    indent = "          "
-    comment_split = " To: "
-    comment_maxlen = (g.x - len(indent) - len(comment_split)) // 2
-    for entry in state['wallet']['transactions']:
-        if 'txid' in entry:
-            entry_time = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(entry['time']))
-            output_string = entry_time + " %8d" % entry['confirmations'] + " conf"
-            delta = entry['amount']
-            # keep track of spendings for later use in addresses view
-            if delta < 0 and 'address' in entry:
-                if str(entry['address']) in state['wallet']['spendings']:
-                    state['wallet']['spendings'][str(entry['address'])] += delta      # TODO: check if fee has to be substracted here also!
-                else:
-                    state['wallet']['spendings'].update({str(entry['address']): delta})
-                
-            if 'fee' in entry:
-                delta += entry['fee'] # this fails if not all inputs owned by wallet; could be 'too negative'
-            output_string += "% 17.8f " % delta + unit
-            output_string += " " + "% 17.8f" % entry['cumulative_balance'] + " " + unit
-            state['wallet']['view_string'].append(output_string)
-            if delta < 0:
-                state['wallet']['view_colorpair'].append(3)
-            else:
-                state['wallet']['view_colorpair'].append(1)
-
-            is_watchonly = watch_only(entry, state)
-            color = 2 if is_watchonly else 0
-            output_string = entry['txid'].rjust(74)
-            state['wallet']['view_string'].append(output_string)
-            state['wallet']['view_colorpair'].append(color)
-
-            address = entry.get('address', '(no address)')
-            output_string = indent + entry['category'].ljust(15) + address.ljust(34)
-            if len(output_string) > g.x - 3:
-                output_string = entry['category'] + ' ' + address
-            if is_watchonly and len(output_string) + 12 <= g.x - 3:
-                output_string += " (watchonly)"
-            state['wallet']['view_string'].append(output_string)
-            state['wallet']['view_colorpair'].append(color)
-
-            if state['wallet']['verbose'] > 0:
-                if 'comment' in entry and 'to' in entry:
-                    comment = _wallet_text(entry['comment'])[:comment_maxlen]
-                    recipient = _wallet_text(entry['to'])[:comment_maxlen]
-                    output_string = indent + comment.ljust(comment_maxlen) + comment_split + recipient
-                    state['wallet']['view_string'].append(output_string)
-                    state['wallet']['view_colorpair'].append(color)
-                else:
-                    state['wallet']['view_string'].append("")
-                    state['wallet']['view_colorpair'].append(color)
-
-            state['wallet']['view_string'].append("")
-            state['wallet']['view_colorpair'].append(0)
-
-    if state['mode'] == "wallet":
+def listsinceblock(s, state, window, rpc_queue):
+    data = s['listsinceblock']
+    data.setdefault('verbose', state.get('wallet', {}).get('verbose', 0))
+    data.update(cursor=0, offset=0, mode='tx')
+    entries = data['transactions']
+    # Preserve the individual RPC entries and their original labels for CSV export.
+    entries.sort(key=lambda e: (-e['confirmations'], e['time'], e['category'] != 'send'))
+    data['csv_data'] = [
+        {'Confirmed': 'true' if entry['confirmations'] > 0 else 'false',
+         'Date': time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(entry['time'])),
+         'Type': entry['category'], 'Label': entry.get('label', ''),
+         'Address': entry.get('address', ''), 'Amount': entry['amount'], 'ID': entry['txid']}
+        for entry in entries
+    ]
+    data['transactions'] = wallet_history.transaction_rows(entries, data.pop('counts', {}))
+    data['tx_count'] = len({entry['txid'] for entry in entries})
+    state['wallet'] = data
+    wallet_transaction_lines(state)
+    if state['mode'] == 'wallet':
         wallet.draw_window(state, window, rpc_queue)
+
+
+def wallet_transaction_lines(state):
+    data = state['wallet']
+    data['view_string'] = []
+    data['view_colorpair'] = []
+    unit = g.coin_unit_test if state.get('testnet') else g.coin_unit
+    width = g.x - 4
+    indent = ' ' * 8
+
+    def line(text, color=0):
+        data['view_string'].append(text)
+        data['view_colorpair'].append(color)
+
+    for entry in data['transactions']:
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(entry['time']))
+        delta = entry['delta']
+        category = entry['category']
+        internal = category == 'self-transfer'
+        color = 2 if internal else (3 if delta < 0 else 1)
+        if not wallet_history.active(entry):
+            color = 5
+            if category not in ('immature', 'orphan'):
+                category = 'inactive ' + category
+        line('{} {:7d} conf {:16.8f} {} {:16.8f} {}'.format(
+            stamp, entry['confirmations'], delta, unit, entry['cumulative_balance'], unit), color)
+
+        watched = watch_only(entry, state)
+        color = 2 if watched else 0
+        line(indent + entry['txid'], color)
+        address = entry.get('address', '(no address)')
+        if entry.get('destinations', 0) > 1:
+            address = '{} destinations (Enter to view)'.format(entry['destinations'])
+        if internal:
+            detail = '{}  {:.8f} {}  Fee {:.8f} {}'.format(
+                category, entry['moved'], unit, abs(entry['fee']), unit)
+            if entry['counts']:
+                detail += '  {} in / {} out'.format(*entry['counts'])
+            line(' ' * min(len(indent), max(0, width - len(detail))) + detail, color)
+            category = 'To:'
+        prefix = (category + ' ').ljust(min(15, width - len(indent) - len(address)))
+        destination = prefix + address
+        if len(indent) + len(destination) <= width:
+            destination = indent + destination
+        if watched and len(destination) + 12 <= width:
+            destination += ' (watchonly)'
+        line(destination, color)
+
+        if data['verbose']:
+            comment = _wallet_text(entry.get('comment', ''))
+            recipient = _wallet_text(entry.get('to', ''))
+            if recipient:
+                limit = (width - len(indent) - 5) // 2
+                comment = comment[:limit].ljust(limit) + ' To: ' + recipient[:limit]
+            line(indent + comment if comment else '', color)
+
+        if not internal:
+            line('')
+
 
 def listreceivedbyaddress(s, state, window, rpc_queue):
-    state['wallet']['addresses'] = s['listreceivedbyaddress']
-    state['wallet']['cursor'] = 0
-    state['wallet']['offset'] = 0
-
-    state['wallet']['addresses_view_string'] = []
-    state['wallet']['addresses_view_colorpair'] = []
-    state['wallet']['mode'] = 'addresses'
-
-    state['wallet']['addresses'].sort(key=lambda entry: 999999 if entry['confirmations'] == 0 else entry['confirmations'], reverse=False)
-
-    unit = g.coin_unit
-    if 'testnet' in state:
-        if state['testnet']:
-            unit = g.coin_unit_test
-
-    for entry in state['wallet']['addresses']:
-        if 'address' in entry:
-            amount_in = entry['amount']
-            # find spendings for address
-            if 'spendings' in state['wallet']:
-                if str(entry['address']) in state['wallet']['spendings']:
-                    amount_out = -state['wallet']['spendings'][str(entry['address'])]
-                    amount = entry['amount'] + state['wallet']['spendings'][str(entry['address'])]
-                else:
-                    amount_out = 0.0
-                    amount = entry['amount']
-            else:
-                amount_out = 0.0
-                amount = entry['amount']
-            
-            if amount > 0:
-                color = 1
-            elif amount < 0:
-                color = 3
-            else:
-                color = 0
-            if watch_only(entry, state):
-                color = 2
-            address = entry['address']
-            amount_text = "%.8f %s" % (amount, unit)
-            label = _wallet_text(entry.get('account', entry.get('label', '')))
-            if color == 2:
-                label = "(watchonly) " + label
-            if len(address) + len(amount_text) + 1 <= g.x - 3:
-                output_string = address + ' ' + amount_text.rjust(73 - len(address))
-            else:
-                output_string = address
-                label = amount_text + ' ' + label
-            state['wallet']['addresses_view_string'].append(output_string)
-            state['wallet']['addresses_view_colorpair'].append(color)
-            
-            output_string = " " + str(str(entry['confirmations']) + " conf").ljust(15)
-            output_string += str(str(len(entry['txids'])) + ' tx').rjust(10)
-            output_string += str("(in:" + "% 1.8f" % amount_in + ", out:" + "% 1.8f" % amount_out + ")").rjust(44)
-            state['wallet']['addresses_view_string'].append(output_string)
-            state['wallet']['addresses_view_colorpair'].append(0)
-
-            state['wallet']['addresses_view_string'].append(" " + label)
-            state['wallet']['addresses_view_colorpair'].append(0)
-
-            state['wallet']['addresses_view_string'].append("")
-            state['wallet']['addresses_view_colorpair'].append(0)
-
-    if state['mode'] == "wallet":
+    data = state['wallet']
+    previous = data.get('addresses', [])
+    selected = None
+    if data.get('mode') == 'addresses' and data.get('cursor', 0) < len(previous):
+        selected = previous[data.get('cursor', 0)]['address']
+    addresses = [e for e in s['listreceivedbyaddress'] if e.get('address')]
+    addresses.sort(key=lambda e: e['confirmations'] or float('inf'))
+    cursor = next((i for i, e in enumerate(addresses) if e['address'] == selected), 0)
+    data.update(addresses=addresses, cursor=cursor, mode='addresses',
+                offset=data.get('offset', 0) if cursor else 0)
+    wallet_address_lines(state)
+    if state['mode'] == 'wallet':
         wallet.draw_window(state, window, rpc_queue)
+
+
+def wallet_address_lines(state):
+    data = state['wallet']
+    data['addresses_view_string'] = []
+    data['addresses_view_colorpair'] = []
+    unit = g.coin_unit_test if state.get('testnet') else g.coin_unit
+    for entry in data['addresses']:
+        address = entry['address']
+        amount_in = entry['amount']
+        amount_out = entry.get('amount_out')
+        if amount_out is None and amount_in:
+            amount_text = 'balance unknown'
+            out_text = 'unknown'
+            color = 5
+        else:
+            amount = amount_in - (amount_out or 0)
+            amount_text = '{:.8f} {}'.format(amount, unit)
+            out_text = '{:.8f}'.format(amount_out or 0)
+            color = 1 if amount > 0 else (3 if amount < 0 else 0)
+        label = _wallet_text(entry.get('account', entry.get('label', '')))
+        if watch_only(entry, state):
+            color = 2
+            label = '(watchonly) ' + label
+        if len(address) + len(amount_text) + 1 <= g.x - 4:
+            first = address + ' ' + amount_text.rjust(71 - len(address))
+        else:
+            first = address
+            label = amount_text + ' ' + label
+        detail = ' {:<15}{:>10}{:>44}'.format(
+            str(entry['confirmations']) + ' conf', str(len(entry['txids'])) + ' tx',
+            '(in: {:.8f}, out: {})'.format(amount_in, out_text))
+        data['addresses_view_string'].extend([first, detail, ' ' + label, ''])
+        data['addresses_view_colorpair'].extend([color, 0, 0, 0])
+
 
 def lastblocktime(s, state, window):
     state['lastblocktime'] = s['lastblocktime']
@@ -418,6 +385,10 @@ def lastblocktime(s, state, window):
 def txid(s, state, window, rpc_queue):
     navigation = s.get('_navigation', {})
     search = state.get('address_search', {})
+    if 'search_id' not in navigation and 'pending_txid' in state:
+        if state['pending_txid'] != s['txid']:
+            return
+        state.pop('pending_txid')
     if 'search_id' in navigation:
         if search.get('id') != navigation['search_id'] or search.get('opening') != s['txid']:
             return
@@ -437,10 +408,11 @@ def txid(s, state, window, rpc_queue):
             tx.draw_window(state, window, rpc_queue)
         return False
 
+    previous = state.get('tx', {})
     state['tx'] = {
         'txid': s['txid'],
         'vin': [],
-        'vout_string': [],
+        'outputs': [],
         'cursor': 0,
         'offset': 0,
         'out_offset': 0,
@@ -449,6 +421,9 @@ def txid(s, state, window, rpc_queue):
         'size': s['size'],
         'verbose': s.get('verbose', False),
     }
+    if navigation.get('notrack') and previous.get('txid') == s['txid']:
+        for key in ('mode', 'cursor', 'offset', 'out_offset'):
+            state['tx'][key] = previous[key]
 
     for vin in s['vin']:
         if 'coinbase' in vin:
@@ -475,7 +450,7 @@ def txid(s, state, window, rpc_queue):
                         buffer_string += " [UNSPENT]"
 
             state['tx']['total_outputs'] += vout['value']
-            state['tx']['vout_string'].extend(textwrap.wrap(buffer_string,g.x - 5)) # change this to scale with window ?
+            state['tx']['outputs'].append(buffer_string)
 
     if 'total_inputs' in s:
         state['tx']['total_inputs'] = s['total_inputs']
@@ -492,6 +467,10 @@ def txid(s, state, window, rpc_queue):
 
     if state['mode'] == 'tx':
         state['show_results'] = False
+        if 'search_id' in navigation:
+            state.pop('tx_origin', None)
+            if s['txid'] in search['positions']:
+                search['cursor'] = search['positions'][s['txid']]
         history = state.setdefault('txid_history', [])
         if navigation.get('history_back'):
             if len(history) > 1 and history[-2]['txid'] == s['txid']:

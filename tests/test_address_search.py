@@ -128,6 +128,27 @@ class AddressScanTests(unittest.TestCase):
         tx_search.receive(state, dict(address_result=2, rows=[{'txid': 'late'}]))
         self.assertEqual(state['address_search']['rows'], [])
 
+    def test_wallet_preview_is_reconciled_without_duplicates_or_losing_selection(self):
+        state = dict(mode='wallet', search_queue=Queue())
+        entry = dict(activity=[dict(txid='gone', height=None, confirmations=0, net=1),
+                               dict(txid='known', height=4, confirmations=1, net=2)])
+        tx_search.start(state, 'addr', wallet_entry=entry)
+        search = state['address_search']
+        search['cursor'] = 1
+        tx_search.receive(state, dict(address_result=1, rows=[dict(txid='new', height=None, net=1)]))
+        tx_search.receive(state, dict(address_result=1, rows=[
+            dict(txid='known', height=4, net=-2), dict(txid='older', height=1, net=4)]))
+        tx_search.receive(state, dict(address_result=1, complete=True, finished=True))
+        self.assertEqual([r['txid'] for r in search['rows']], ['new', 'known', 'older'])
+        self.assertEqual(search['rows'][search['cursor']]['net'], -2)
+        self.assertEqual(entry['activity'][1]['net'], 2)
+        tx_search.start(state, 'addr', refresh=True)
+        search = state['address_search']
+        self.assertIs(search['wallet_entry'], entry)
+        tx_search.receive(state, dict(address_result=2, error=True, finished=True, status='No index'))
+        self.assertIn('Wallet results', search['status'])
+        self.assertEqual(len(search['rows']), 2)
+
 
 if __name__ == '__main__':
     unittest.main()

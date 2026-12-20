@@ -29,128 +29,151 @@ def read_amount(value):
 		pass
 	return None
 
-def draw_window(state, window, rpc_queue=None, do_clear = True):
+def _draw_header(state, window):
+	unit = g.coin_unit_test if state.get('testnet') else g.coin_unit
+	addresses = state['wallet']['mode'] == 'addresses'
 
+	def row(y, text, hint, short, style=curses.A_BOLD):
+		window.addstr(y, 1, text, style)
+		space = g.x - len(text) - 3
+		if len(hint) > space:
+			hint = short
+		if len(hint) <= space:
+			g.addstr_rjust(window, y, hint, curses.A_BOLD, 1)
+
+	balance = ''
+	if 'balance' in state:
+		balance = 'Balance: {:.8f} {}'.format(state['balance'], unit)
+		if state.get('unconfirmedbalance'):
+			balance += ' ({:+.8f} unconf)'.format(state['unconfirmedbalance'])
+	if addresses:
+		row(0, balance, '(W: transactions, A: refresh, R: new address)', 'W:tx A:refresh R:new')
+	else:
+		row(0, balance, '(W: refresh, A: list addresses, R: new address)', 'W:refresh A:addrs R:new')
+	row(1, fee_description(state, unit) or '', '(X: set tx fee, S: send ' + unit + ')', 'X:fee S:send')
+
+	info = state.get('walletinfo')
+	status = ''
+	style = curses.A_BOLD
+	if info is not None:
+		status = 'Wallet status: '
+		if info.get('private_keys_enabled') is False:
+			status += 'watch-only'
+		elif 'unlocked_until' not in info:
+			status += 'not encrypted!'
+			style |= curses.A_REVERSE
+		elif info['unlocked_until'] == 0:
+			status += 'locked'
+		else:
+			try:
+				status += 'unlocked until ' + time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(info['unlocked_until']))
+			except (ValueError, OverflowError, OSError):
+				status += 'unlocked'
+			style |= curses.A_REVERSE
+	if addresses:
+		row(2, status, '(L: export wallet.dat)', 'L:backup', style)
+	else:
+		row(2, status, '(E: export all txs, L: export wallet.dat)', 'E:export L:backup', style)
+	window.refresh()
+
+
+def draw_window(state, window, rpc_queue=None, do_clear=True):
 	if do_clear:
 		window.clear()
 		window.refresh()
 
-	win_header = curses.newwin(3, g.x, 0, 0)
-
-	unit = g.coin_unit
-	if 'testnet' in state:
-		if state['testnet']:
-			unit = g.coin_unit_test
-
 	if 'wallet' in state:
-		if 'balance' in state:
-			balance_string = "Balance: " + "%0.8f" % state['balance'] + " " + unit
-			if 'unconfirmedbalance' in state:
-				if state['unconfirmedbalance'] != 0:
-					balance_string += " (+" + "%0.8f" % state['unconfirmedbalance'] + " unconf)"
-			window.addstr(0, 1, balance_string, curses.A_BOLD)
-		
-		if 'walletinfo' in state:
-			fee_string = fee_description(state, unit)
-			if fee_string:
-				window.addstr(1, 1, fee_string, curses.A_BOLD)
-			fee_string = "Wallet status: "
-			if state['walletinfo'].get('private_keys_enabled') is False:
-				window.addstr(2, 1, fee_string + 'watch-only', curses.A_BOLD)
-			elif 'unlocked_until' in state['walletinfo']:
-				if state['walletinfo']['unlocked_until'] == 0:
-					fee_string += 'locked'
-					window.addstr(2, 1, fee_string, curses.A_BOLD)
-				else:
-					try:
-						fee_string += 'unlocked until ' + time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(state['walletinfo']['unlocked_until']))
-					except ValueError:
-						fee_string += 'unlocked!!! (' + str(state['walletinfo']['unlocked_until'])+ ')'
-					window.addstr(2, 1, fee_string, curses.A_BOLD + curses.A_REVERSE)
+		mode = state['wallet']['mode']
+		if mode in ('tx', 'addresses'):
+			_draw_header(state, window)
+			if mode == 'tx':
+				draw_transactions(state)
 			else:
-				fee_string += 'not encrypted!'
-				window.addstr(2, 1, fee_string, curses.A_BOLD + curses.A_REVERSE)
-
-		if state['wallet']['mode'] == 'tx':
-			g.addstr_rjust(window, 0, "(W: refresh, A: list addresses, R: new address)", curses.A_BOLD, 1)
-			g.addstr_rjust(window, 1, "(X: set tx fee, S: send " + unit + ")", curses.A_BOLD, 1)
-			g.addstr_rjust(window, 2, "(E: export all txs, L: export wallet.dat)", curses.A_BOLD, 1)
-			draw_transactions(state)
-		elif state['wallet']['mode'] == 'settxfee':
+				draw_addresses(state)
+		elif mode == 'settxfee':
 			draw_fee_input_window(state, window, rpc_queue)
-		elif state['wallet']['mode'] == 'newaddress':
+		elif mode == 'newaddress':
 			draw_new_address_window(state, window, rpc_queue)
-		elif state['wallet']['mode'] == 'sendtoaddress':
+		elif mode == 'sendtoaddress':
 			draw_send_coins_window(state, window, rpc_queue)
-		elif state['wallet']['mode'] == 'backupwallet':
+		elif mode == 'backupwallet':
 			draw_backup_wallet_window(state, window, rpc_queue)
-		elif state['wallet']['mode'] == 'exporttx':
+		elif mode == 'exporttx':
 			draw_exporttx_window(state, window, rpc_queue)
-		else:
-			g.addstr_rjust(window, 0, "(W: refresh, A: list addresses, R: new address)", curses.A_BOLD, 1)
-			g.addstr_rjust(window, 1, "(X: set tx fee, S: send " + unit + ")", curses.A_BOLD, 1)
-			g.addstr_rjust(window, 2, "(E: export all txs, L: export wallet.dat)", curses.A_BOLD, 1)
-			draw_addresses(state)
-
 	else:
+		win_header = curses.newwin(3, g.x, 0, 0)
 		if rpc_queue.qsize() > 0:
 			g.addstr_cjust(win_header, 0, "...waiting for wallet information being processed...", curses.A_BOLD + curses.color_pair(3))
 		else:
 			win_header.addstr(0, 1, "no wallet information loaded.", curses.A_BOLD + curses.color_pair(3))
 			win_header.addstr(1, 1, "press 'W' to refresh", curses.A_BOLD)
-
-	win_header.refresh()
+		win_header.refresh()
 	footer.draw_window(state, rpc_queue)
 
-def list_edge(state, end):
-	data = state['wallet']
-	if data['mode'] == 'tx' and data.get('transactions'):
-		data['cursor'] = len(data['transactions']) - 1 if end else 0
-		data['offset'] = max(0, len(data['view_string']) - (state['y'] - 6)) if end else 0
-		draw_transactions(state)
-	elif data['mode'] == 'addresses' and data.get('addresses_view_string'):
-		data['offset'] = max(0, len(data['addresses_view_string']) - (state['y'] - 6)) if end else 0
-		draw_addresses(state)
+
+def scroll(state, direction, page=False, edge=False):
+	data = state.get('wallet', {})
+	if data.get('mode') == 'tx' and data.get('transactions'):
+		height = 4 + data['verbose']
+		count = len(data['transactions'])
+		draw = draw_transactions
+	elif data.get('mode') == 'addresses' and data.get('addresses_view_string'):
+		height = 4
+		count = len(data['addresses_view_string']) // height
+		draw = draw_addresses
+	else:
+		return
+	step = max(1, (state['y'] - 6) // height) if page else 1
+	cursor = data['cursor']
+	target = max(0, min(cursor + direction * (count if edge else step), count - 1))
+	if page:
+		data['offset'] += (target - cursor) * height
+	data['cursor'] = target
+	draw(state)
 
 
-def _draw_lines(win, lines, colors, offset, selected=None):
-	for index in range(offset, min(len(lines), offset + g.viewport_heigth - 1)):
+def _draw_lines(win, data, lines, colors, height, marker_line):
+	capacity = win.getmaxyx()[0] - 1
+	# Keep the entire selected item visible after paging, resize or a change of view.
+	first = data['cursor'] * height
+	offset = min(data['offset'], first, len(lines) - capacity)
+	offset = data['offset'] = max(0, offset, first + height - capacity)
+	selected = first + marker_line
+	for index in range(offset, min(len(lines), offset + capacity)):
 		y = index + 1 - offset
-		win.addstr(y, 1, lines[index][:g.x - 3], curses.color_pair(colors[index]))
+		win.addstr(y, 3, lines[index][:g.x - 4], curses.color_pair(colors[index]))
 		if index == selected:
-			win.addstr(y, 1, ">", curses.A_REVERSE | curses.A_BOLD)
+			win.addstr(y, 2 if y == 1 and offset else 1, ">", curses.A_REVERSE | curses.A_BOLD)
+	if offset:
+		win.addstr(1, 1, "^")
+	if offset + capacity < len(lines):
+		win.addstr(capacity, 1, "v")
 
 
 def draw_transactions(state):
-	g.viewport_heigth = g.y - 5
-	win = curses.newwin(g.viewport_heigth, g.x, 4, 0)
+	win = curses.newwin(g.y - 5, g.x, 4, 0)
 	data = state['wallet']
 	style = curses.A_BOLD | curses.color_pair(5)
-	win.addstr(0, 1, "{:,d} transactions:".format(len(data['transactions'])), style)
-	caption = "(Up/Down Home/End, Enter:view, V:{}verbose)".format("less " if data['verbose'] else "")
+	rows = len(data['transactions'])
+	count = data.get('tx_count', rows)
+	title = "{:,d} transactions:".format(count) if count == rows else "{:,d} tx / {:,d} entries:".format(count, rows)
+	win.addstr(0, 1, title, style)
+	caption = "(Up/Dn PgUp/PgDn Home/End, Enter:view, V:{})".format("less" if data['verbose'] else "verbose")
 	g.addstr_rjust(win, 0, caption, style, 1)
 
-	# Wallet entries occupy four lines, or five with comments enabled.
-	lines = 5 if data['verbose'] else 4
-	first = data['cursor'] * lines
-	capacity = g.viewport_heigth - 1
-	offset = min(data['offset'], first, len(data['view_string']) - capacity)
-	data['offset'] = max(0, offset, first + lines - capacity)
-	_draw_lines(win, data['view_string'], data['view_colorpair'], data['offset'], first + 1)
+	_draw_lines(win, data, data['view_string'], data['view_colorpair'], 4 + data['verbose'], 1)
 	win.refresh()
 
 
 def draw_addresses(state):
-	g.viewport_heigth = g.y - 5
-	win = curses.newwin(g.viewport_heigth, g.x, 4, 0)
+	win = curses.newwin(g.y - 5, g.x, 4, 0)
 	data = state['wallet']
 	if 'addresses_view_string' in data:
 		lines = data['addresses_view_string']
 		style = curses.A_BOLD | curses.color_pair(5)
-		win.addstr(0, 1, str(len(lines) // 4) + " addresses:", style)
-		g.addstr_rjust(win, 0, "(Up/Down: scroll, Home/End: first/last)", style, 1)
-		data['offset'] = max(0, min(data['offset'], len(lines) - (g.viewport_heigth - 1)))
-		_draw_lines(win, lines, data['addresses_view_colorpair'], data['offset'])
+		win.addstr(0, 1, "{:,d} addresses:".format(len(lines) // 4), style)
+		g.addstr_rjust(win, 0, "(Up/Dn PgUp/PgDn Home/End, Enter:address history)", style, 1)
+		_draw_lines(win, data, lines, data['addresses_view_colorpair'], 4, 0)
 	else:
 		g.addstr_cjust(win, 0, "...waiting for address information being processed...", curses.A_BOLD + curses.color_pair(3))
 	win.refresh()

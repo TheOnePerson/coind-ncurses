@@ -53,6 +53,8 @@ class CompatibilityTests(unittest.TestCase):
         self.node.getunconfirmedbalance.assert_not_called()
 
     def test_wallet_queries_omit_obsolete_arguments(self):
+        self.node.listsinceblock.return_value = {'transactions': []}
+        self.node.listreceivedbyaddress.return_value = []
         for version in (230200, 320100):
             rpc.handle_request(self.node, self.out, 'listsinceblock', version, 0)
             rpc.handle_request(self.node, self.out, 'listreceivedbyaddress', version, 0)
