@@ -118,6 +118,11 @@ class AuthServiceProxy(object):
     def close(self):
         self.__conn.close()
 
+    def _set_timeout(self, timeout):
+        self.__timeout = self.__conn.timeout = timeout
+        if self.__conn.sock is not None:
+            self.__conn.sock.settimeout(timeout)
+
     def __getattr__(self, name):
         if name.startswith('__') and name.endswith('__'):
             # Python internal stuff
@@ -148,6 +153,8 @@ class AuthServiceProxy(object):
     @staticmethod
     def _result(response):
         # A null result is valid for commands such as walletpassphrase and gettxout.
+        if not isinstance(response, dict):
+            raise httplib.HTTPException('Invalid RPC result')
         if response.get('error') is not None:
             raise JSONRPCException(response['error'])
         if 'result' not in response:
@@ -171,7 +178,10 @@ class AuthServiceProxy(object):
                              'User-Agent': USER_AGENT,
                              'Authorization': self.__auth_header,
                              'Content-type': 'application/json'})
-        return [self._result(response) for response in self._get_response()]
+        responses = self._get_response()
+        if not isinstance(responses, list):
+            raise httplib.HTTPException('Invalid RPC batch response')
+        return [self._result(response) for response in responses]
 
     def _get_response(self):
         http_response = self.__conn.getresponse()
@@ -179,8 +189,11 @@ class AuthServiceProxy(object):
             raise JSONRPCException({
                 'code': -342, 'message': 'missing HTTP response from server'})
 
-        responsedata = http_response.read().decode('utf8')
+        responsedata = http_response.read()
         if http_response.status in (401, 403):
             raise JSONRPCException({'code': http_response.status, 'message': 'RPC access denied'})
-        response = json.loads(responsedata, parse_float=decimal.Decimal)
+        try:
+            response = json.loads(responsedata.decode('utf8'), parse_float=decimal.Decimal)
+        except ValueError:
+            raise httplib.HTTPException('Invalid RPC response') from None
         return response

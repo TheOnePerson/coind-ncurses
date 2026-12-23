@@ -19,7 +19,7 @@ import global_mod as g
 import wallet_history
 
 
-def init(interface_queue, cfg):
+def init(interface_queue, cfg, timeout=500):
     rpcuser = cfg.get('rpcuser')
     rpcpassword = cfg.get('rpcpassword')
     if not rpcuser or not rpcpassword:
@@ -35,7 +35,7 @@ def init(interface_queue, cfg):
         path = '/wallet/' + quote(cfg['rpcwallet'], safe='')
     url = '%s://%s:%s@%s:%s%s' % (protocol, quote(rpcuser, safe=''),
                                    quote(rpcpassword, safe=''), host, port, path)
-    return AuthServiceProxy(url, None, 500)
+    return AuthServiceProxy(url, None, timeout)
 
 
 def getblock(rpchandle, interface_queue, block_to_get, queried=False, new=False):
@@ -200,6 +200,8 @@ def console_command(rpc, command, secrets=None):
     try:
         result = getattr(rpc, method)(*arguments)
     except JSONRPCException as error:
+        if error.code in (-28, -342, -343):
+            raise
         if secrets:
             return '%s: RPC error (details hidden for private input)' % error.code
         return str(error)
@@ -252,10 +254,31 @@ def _wallet_io(decoded):
     return inputs, len(decoded['vout'])
 
 
+def diagnostics(rpc):
+    """Optional calls vary by coin, Core version and RPC permissions."""
+    data = {}
+    for method in ('getnetworkinfo', 'getblockchaininfo', 'getindexinfo', 'uptime',
+                   'getmempoolinfo', 'getrpcinfo'):
+        try:
+            result = getattr(rpc, method)()
+            if method == 'getrpcinfo':
+                # Only keep the log location as a hint for local storage discovery.
+                if isinstance(result, dict) and isinstance(result.get('logpath'), str):
+                    data['logpath'] = result['logpath']
+            else:
+                data[method] = result
+        except JSONRPCException as error:
+            if error.code in (-28, -342, -343):
+                raise
+    return data
+
+
 def handle_request(rpc, interface_queue, s, core_version, blockcount, wallet_cache=None):
     if not isinstance(s, dict):
         s = {s: True}
-    if 'consolecommand' in s:
+    if 'diagnostics' in s:
+        interface_queue.put({'diagnostics': diagnostics(rpc), 'timestamp': time.time()})
+    elif 'consolecommand' in s:
         try:
             if 'console_secrets' not in s:
                 s = prepare_request(s['consolecommand'])
@@ -329,53 +352,137 @@ def handle_request(rpc, interface_queue, s, core_version, blockcount, wallet_cac
                 return
 
 
-def loop(interface_queue, rpc_queue, cfg, coinmode=None):
-    # Windows starts a fresh interpreter for the RPC process.
-    if coinmode is not None:
-        g.coinmode = coinmode
-        g.init_coinmode()
-    rpc = None
-    try:
-        rpc = init(interface_queue, cfg)
-        if rpc is None:
-            return
+RETRY_SECONDS = 5
+POLL_TIMEOUT = 15
 
-        network = rpc.getnetworkinfo()
-        interface_queue.put({'getnetworkinfo': network})
+
+class SessionQueue:
+    """Bind UI requests to the last connection acknowledged by the UI."""
+
+    def __init__(self, queue, state):
+        self.queue = queue
+        self.state = state
+
+    def put(self, request):
+        if request in ({'stop': True}, {'reconnect': True}):
+            self.queue.put(request)
+        elif self.state.get('online'):
+            self.queue.put({'session': self.state['session'], 'request': request})
+
+    def qsize(self):
         try:
-            names = command_names(rpc.help())
-            if names:
-                interface_queue.put({'console_commands': names})
-        except JSONRPCException:
-            # A restricted RPC account can still use the built-in completions.
-            pass
-        core_version = network['version'] if g.coinmode == 'BTC' else 0
-        wallet_enabled = cfg.get('disablewallet') != '1'
-        if not wallet_enabled:
-            interface_queue.put({'wallet_unavailable': 'wallet disabled'})
+            return self.queue.qsize()
+        except NotImplementedError:
+            return 0
 
-        height = None
-        next_update = 0
-        wallet_cache = {}
-        while True:
-            if time.time() >= next_update:
-                height = update(rpc, interface_queue, core_version, height, wallet_enabled)
-                next_update = time.time() + 2
-            try:
-                request = rpc_queue.get(True, 0.1)
-            except Empty:
-                continue
-            if 'stop' in request:
-                return
+
+def _reason(error):
+    # Never include the RPC URL, request, credentials or arbitrary server text.
+    if isinstance(error, JSONRPCException):
+        return {-28: 'Node starting', 401: 'Access denied', 403: 'Access denied'}.get(
+            error.code, 'RPC error %s' % error.code)
+    if isinstance(error, ConnectionRefusedError):
+        return 'Connection refused'
+    if isinstance(error, socket.timeout):
+        return 'Timed out'
+    if isinstance(error, socket.gaierror):
+        return 'Host not found'
+    if isinstance(error, ValueError):
+        return 'Invalid response'
+    return 'Connection lost'
+
+
+def _wait_for_retry(rpc_queue, deadline):
+    while time.monotonic() < deadline:
+        try:
+            message = rpc_queue.get(True, max(0, deadline - time.monotonic()))
+        except Empty:
+            break
+        if message == {'stop': True}:
+            return False
+        if message == {'reconnect': True}:
+            break
+        # Discard queued work as soon as possible, including any private input.
+        del message
+    return True
+
+
+def _session(rpc, interface_queue, rpc_queue, cfg, session):
+    network = rpc.getnetworkinfo()
+    interface_queue.put({'getnetworkinfo': network})
+    try:
+        names = command_names(rpc.help())
+        if names:
+            interface_queue.put({'console_commands': names})
+    except JSONRPCException:
+        # A restricted RPC account can still use the built-in completions.
+        pass
+    core_version = network['version'] if g.coinmode == 'BTC' else 0
+    wallet_enabled = cfg.get('disablewallet') != '1'
+    if not wallet_enabled:
+        interface_queue.put({'wallet_unavailable': 'wallet disabled'})
+
+    height = None
+    next_update = 0
+    wallet_cache = {}
+    while True:
+        if time.monotonic() >= next_update:
+            height = update(rpc, interface_queue, core_version, height, wallet_enabled)
+            interface_queue.put({'connection': {'online': True, 'session': session,
+                                                'updated': time.time()}})
+            next_update = time.monotonic() + 2
+        try:
+            message = rpc_queue.get(True, 0.1)
+        except Empty:
+            continue
+        if message == {'stop': True}:
+            return
+        if not isinstance(message, dict) or message.get('session') != session:
+            del message
+            continue
+        request = message['request']
+        del message
+        try:
+            # Rescans and large wallet queries can take much longer than a poll.
+            if request != 'diagnostics':
+                rpc._set_timeout(500)
             try:
                 handle_request(rpc, interface_queue, request, core_version, height, wallet_cache)
             except JSONRPCException as error:
+                if error.code in (-28, -342, -343):
+                    raise
                 interface_queue.put({'rpc_error': str(error)})
-            finally:
-                # Do not keep passphrases alive while waiting for the next request.
-                del request
-    except (JSONRPCException, socket.error, HTTPException, ValueError) as error:
-        interface_queue.put({'stop': '%s RPC: %s' % (g.rpc_deamon, error)})
-    finally:
-        if rpc is not None:
-            rpc.close()
+        except (JSONRPCException, OSError, HTTPException, ValueError):
+            if isinstance(request, dict) and any(k in request for k in (
+                    'consolecommand', 'sendtoaddress', 'getnewaddress', 'backupwallet',
+                    'importaddress', 'settxfee')):
+                interface_queue.put({'uncertain_result': True})
+            raise
+        finally:
+            del request
+            rpc._set_timeout(POLL_TIMEOUT)
+
+
+def loop(interface_queue, rpc_queue, cfg, coinmode=None):
+    if coinmode is not None:
+        g.coinmode = coinmode
+        g.init_coinmode()
+    session = 0
+    while True:
+        rpc = None
+        session += 1
+        try:
+            rpc = init(interface_queue, cfg, timeout=POLL_TIMEOUT)
+            if rpc is None:
+                return
+            _session(rpc, interface_queue, rpc_queue, cfg, session)
+            return
+        except (JSONRPCException, OSError, HTTPException, ValueError) as error:
+            deadline = time.monotonic() + RETRY_SECONDS
+            interface_queue.put({'connection': {'online': False, 'error': _reason(error),
+                                                'retry_at': deadline}})
+        finally:
+            if rpc is not None:
+                rpc.close()
+        if not _wait_for_retry(rpc_queue, deadline):
+            return

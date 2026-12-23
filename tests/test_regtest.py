@@ -11,10 +11,12 @@ import unittest
 from unittest.mock import patch
 
 import address_search
+import diagnostics
 import global_mod as g
 import interface
 import process
 import rpc
+from logview import LogView
 from anycoinrpc.authproxy import JSONRPCException
 
 
@@ -30,6 +32,8 @@ class Regtest(unittest.TestCase):
                 '-server=1', '-nosettings', '-rpcbind=127.0.0.1', '-rpcport=' + str(port),
                 '-listen=0', '-connect=0', '-dnsseed=0', '-discover=0', '-listenonion=0',
                 '-printtoconsole=0', '-fallbackfee=0.0002', '-blockfilterindex=1']
+        self.args = args
+        self.logfile = Path(directory.name, 'regtest', 'debug.log')
         self.node = subprocess.Popen(args, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         self.addCleanup(self.stop_node)
         cookie = Path(directory.name, 'regtest', '.cookie')
@@ -57,6 +61,68 @@ class Regtest(unittest.TestCase):
             except (AttributeError, OSError, JSONRPCException):
                 self.node.terminate()
             self.node.wait(timeout=45)
+
+    def test_debug_during_restart(self):
+        requests, events = multiprocessing.Queue(), multiprocessing.Queue()
+        # Use fixed RPC credentials for this restart test. Regtest cookies rotate.
+        self.stop_node()
+        user, password = 'regtest', os.urandom(16).hex()
+        cfg = dict(self.cfg, rpcuser=user, rpcpassword=password, disablewallet='1')
+        worker = multiprocessing.Process(target=rpc.loop, args=(events, requests, cfg, 'BTC'))
+        worker.start()
+
+        def wait_for(key, online=None):
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                event = events.get(timeout=max(0.1, deadline - time.monotonic()))
+                self.assertNotIn('stop', event)
+                if key in event and (online is None or event[key]['online'] == online):
+                    return event[key]
+            self.fail('Timed out waiting for ' + key)
+
+        def restart(manual=False):
+            args = self.args + ['-rpcuser=' + user, '-rpcpassword=' + password]
+            self.node = subprocess.Popen(args, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            self.client = rpc.init(None, cfg)
+            for _ in range(150):
+                try:
+                    self.client.getnetworkinfo()
+                    break
+                except (OSError, JSONRPCException):
+                    self.client.close()
+                    time.sleep(0.1)
+            if manual:
+                requests.put({'reconnect': True})
+            return wait_for('connection', True)['session']
+
+        try:
+            wait_for('connection', False)
+            reader = LogView(self.logfile)
+            reader.poll(True)
+            while reader.scan:
+                reader.poll()
+            self.assertTrue(reader.rows)
+            session = restart(manual=True)
+            requests.put({'session': session, 'request': 'diagnostics'})
+            data = wait_for('diagnostics')
+            self.assertEqual(data['getblockchaininfo']['chain'], 'regtest')
+            self.assertEqual(Path(data['logpath']).resolve(), self.logfile.resolve())
+            settings = diagnostics.options(dict(cfg, datadir=str(self.logfile.parent.parent / 'other')))
+            rows = diagnostics.host_rows(settings, {}, logpath=data['logpath'], chain='regtest')
+            self.assertIn('Blocks path   %s' % (self.logfile.parent / 'blocks').resolve(), rows)
+            self.assertIn('basic block filter index', data['getindexinfo'])
+            self.assertGreaterEqual(data['uptime'], 0)
+            self.stop_node()
+            wait_for('connection', False)
+            self.assertGreater(restart(), session)
+        finally:
+            requests.put({'stop': True})
+            worker.join(timeout=5)
+            if worker.is_alive():
+                worker.terminate()
+                worker.join()
+            requests.close()
+            events.close()
 
     def test_address_search_in_mempool_and_blocks_without_txindex(self):
         if self.version < 290000:

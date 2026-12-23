@@ -27,6 +27,8 @@ import splash
 import console
 import net
 import forks
+import debug_view
+import footer
 
 
 def _wallet_text(text):
@@ -62,6 +64,8 @@ def resize(s, state, window, rpc_queue):
         net.draw_window(state, window, rpc_queue)
     elif state['mode'] == 'forks':
         forks.draw_window(state, window, rpc_queue)
+    elif state['mode'] == 'debug':
+        debug_view.draw_window(state, window, rpc_queue)
 
 def getnetworkinfo(s, state, window, rpc_queue):
     version = s['getnetworkinfo']['version']
@@ -150,7 +154,12 @@ def getnettotals(s, state, window, rpc_queue):
     state['totalbytesrecv'] = s['getnettotals']['totalbytesrecv']
     state['totalbytessent'] = s['getnettotals']['totalbytessent']
 
-    state['history']['getnettotals'].append(s['getnettotals'])
+    samples = state['history']['getnettotals']
+    current = s['getnettotals']
+    if samples and (current['timemillis'] <= samples[-1]['timemillis'] or
+                    any(current[k] < samples[-1][k] for k in ('totalbytesrecv', 'totalbytessent'))):
+        samples.clear()  # Counter reset on restart, or a discontinuity in the node's clock.
+    samples.append(current)
 
     # ensure getnettotals history does not fill RAM eventually, 300 items is enough
     if len(state['history']['getnettotals']) > 500:
@@ -496,6 +505,39 @@ def consolecommand(s, state, window, rpc_queue):
 def estimatefee(s, state, window):
     state['estimatefee'] = s['estimatefee']
 
+def connection(event, state, window, rpc_queue):
+    changed = event['online'] != state.get('online')
+    state['online'] = event['online']
+    if event['online']:
+        state.update(session=event['session'], updated=event['updated'])
+        state.pop('connection_error', None)
+        state.pop('retry_at', None)
+        if changed and rpc_queue is not None:
+            mode = state['mode']
+            if mode == 'wallet':
+                rpc_queue.put('getwalletinfo')
+                rpc_queue.put('listreceivedbyaddress' if state.get('wallet', {}).get('mode') == 'addresses'
+                              else 'listsinceblock')
+            elif mode in ('peers', 'mempool', 'forks'):
+                rpc_queue.put({'peers': 'getpeerinfo', 'mempool': 'getrawmempool',
+                               'forks': 'getchaintips'}[mode])
+    else:
+        state.update(connection_error=event['error'], retry_at=event['retry_at'])
+        state.pop('rpc_error', None)
+        state.pop('newtransaction', None)
+        if 'wallet' in state and state['wallet'].get('mode') != 'addresses':
+            state['wallet']['mode'] = 'tx'
+        tx.cancel_pending(state)
+        state.get('address_search', {}).pop('opening', None)
+        state['blocks']['loaded'] = 1
+        state['diagnostics_pending'] = False
+    if changed:
+        state['next_diagnostics'] = 0
+        if window is not None:
+            resize({}, state, window, rpc_queue)
+            footer.draw_window(state, rpc_queue)
+
+
 def queue(state, window, interface_queue, rpc_queue=None):
     while True:
         try:
@@ -504,6 +546,11 @@ def queue(state, window, interface_queue, rpc_queue=None):
             return False
 
         if 'resize' in s: resize(s, state, window, rpc_queue)
+        elif 'connection' in s: connection(s['connection'], state, window, rpc_queue)
+        elif 'uncertain_result' in s: state['uncertain_result'] = True
+        elif 'diagnostics' in s:
+            state.update(diagnostics=s['diagnostics'], diagnostics_time=s['timestamp'],
+                         diagnostics_pending=False, debug_redraw=True)
         elif 'getnetworkinfo' in s: getnetworkinfo(s, state, window, rpc_queue)
         elif 'getconnectioncount' in s: getconnectioncount(s, state, window)
         elif 'getbalance' in s: getbalance(s, state, window)

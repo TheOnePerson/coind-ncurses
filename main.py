@@ -20,6 +20,7 @@ import rpc
 import interface
 import config
 import address_search
+import diagnostics
 
 def interrupt_signal(signal, frame):
     s = {'stop': "Interrupt signal caught"}
@@ -46,6 +47,11 @@ if __name__ == '__main__':
                         help="coin mode, either BTC (default), BCH, BSV, BTG, or LTC",
                         default="BTC")
     parser.add_argument("--wallet", help="name of the loaded wallet to use for RPC calls")
+    parser.add_argument("--blocksdir", metavar="PATH",
+                        help="local block file directory for Debug storage statistics")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--logfile", metavar="PATH", help="read this local debug log in Debug (D)")
+    source.add_argument("--journal", metavar="UNIT", help="read this systemd unit with journalctl in Debug (D)")
     args = parser.parse_args()
 
     # get coin mode
@@ -84,7 +90,9 @@ if __name__ == '__main__':
         search_process.daemon = True
         search_process.start()
     try:
-        interface.main(interface_queue, rpc_queue, search_queue)
+        options = diagnostics.options(cfg, args.logfile, args.journal, config=args.config,
+                                      blocksdir=args.blocksdir)
+        interface.main(interface_queue, rpc_queue, search_queue, options)
     finally:
         if search_queue is not None:
             search_queue.put(None)
@@ -92,4 +100,7 @@ if __name__ == '__main__':
             if search_process.is_alive():
                 search_process.terminate()
                 search_process.join()
-        rpc_process.join()
+        rpc_process.join(timeout=2)
+        if rpc_process.is_alive():
+            rpc_process.terminate()
+            rpc_process.join()

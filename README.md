@@ -32,6 +32,7 @@ For everyone who does not want to manage the BTC/BCH/BSV/BTG/LTC deamon (aka 'bi
 * Wallet functionality can also be completely disabled (put 'disablewallet=1' in your bitcoin.conf)
 * Mempool monitor
 * Enhanced console functionality (auto-complete and build-in help)
+* Debug functions: browse Bitcoin client's log file and show status details. Find more information [here.](DEBUG.md)
 
 ## Installation
 

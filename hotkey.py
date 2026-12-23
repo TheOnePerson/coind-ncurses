@@ -15,6 +15,8 @@ import console
 import net
 import forks
 import footer
+import debug_view
+import splash
 
 def change_mode(state, window, mode, rpc_queue=None):
     try:
@@ -22,6 +24,10 @@ def change_mode(state, window, mode, rpc_queue=None):
     except ValueError:
         return False
 
+    if mode == 'debug' and state['mode'] != 'debug':
+        state['debug_previous'] = state['mode']
+    if state['mode'] == 'debug' and mode != 'debug':
+        debug_view.leave(state)
     state['mode'] = mode
 
     if mode == 'home':
@@ -42,6 +48,8 @@ def change_mode(state, window, mode, rpc_queue=None):
         net.draw_window(state, window, rpc_queue)
     elif mode == 'forks':
         forks.draw_window(state, window, rpc_queue)
+    elif mode == 'debug':
+        debug_view.draw_window(state, window, rpc_queue)
     
 def key_left(state, window, rpc_queue):
     try:
@@ -511,19 +519,49 @@ modemap = {
 
 def check(state, window, rpc_queue):
     key = window.getch()
-    if key >= 0 and state.pop('rpc_error', None):
+    if key < 0:
+        return False
+    if key == 27 and state.pop('uncertain_result', False):
+        footer.draw_window(state, rpc_queue)
+        return False
+    if state.pop('rpc_error', None):
         footer.draw_window(state, rpc_queue)
 
-    if key < 0 or state['mode'] == 'splash':
-        pass
+    if key in (ord('q'), ord('Q')):
+        return True
+    if key in (ord('d'), ord('D')):
+        change_mode(state, window, 'debug', rpc_queue)
+        return False
+    if state.get('online') is False and key in (ord('r'), ord('R')):
+        rpc_queue.put({'reconnect': True})
+        return False
+    if state['mode'] == 'debug':
+        if debug_view.handle_key(key, state, window, rpc_queue):
+            return False
+        if key == 27:
+            previous = state.get('debug_previous')
+            if previous == 'splash' and 'updated' not in state:
+                debug_view.leave(state)
+                state['mode'] = 'splash'
+                splash.draw_window(state, window, rpc_queue)
+                footer.draw_window(state, rpc_queue)
+            else:
+                change_mode(state, window, previous if previous in g.modes else 'home', rpc_queue)
+            return False
 
-    elif key in keymap:
+    if state['mode'] == 'splash':
+        return False
+    if state.get('online') is False:
+        # Keep cached lists scrollable, without launching RPC dialogs or searches.
+        if 'updated' not in state:
+            return False
+        if key in (curses.KEY_ENTER, 10, 13) or key in map(ord, 'aAsSxXlLjJkKvVgG'):
+            return False
+
+    if key in keymap:
         keymap[key](state, window, rpc_queue)
 
     elif key in modemap:
         change_mode(state, window, modemap[key], rpc_queue)
-
-    elif key == ord('q') or key == ord('Q'): # quit
-        return True
 
     return False

@@ -35,7 +35,7 @@ def get_splash_array():
 def draw_window(state, window, rpc_queue):
     window.clear()
     window.refresh()
-    win_splash = curses.newwin(12, 76, 0, 0)
+    win_splash = curses.newwin(11, 76, 0, 0)
 
     color = curses.color_pair(0)
     if 'testnet' in state:
