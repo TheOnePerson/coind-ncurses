@@ -102,8 +102,8 @@ def draw_window(state, window, rpc_queue=None, do_clear=True):
 			draw_exporttx_window(state, window, rpc_queue)
 	else:
 		win_header = curses.newwin(3, g.x, 0, 0)
-		if rpc_queue.qsize() > 0:
-			g.addstr_cjust(win_header, 0, "...waiting for wallet information being processed...", curses.A_BOLD + curses.color_pair(3))
+		if 'wallet' in state.get('loading', {}):
+			win_header.addstr(0, 1, 'Loading wallet transactions...', curses.A_BOLD)
 		else:
 			win_header.addstr(0, 1, "no wallet information loaded.", curses.A_BOLD + curses.color_pair(3))
 			win_header.addstr(1, 1, "press 'W' to refresh", curses.A_BOLD)

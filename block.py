@@ -11,7 +11,9 @@ def draw_window(state, window, rpc_queue=None):
     window.refresh()
     win_header = curses.newwin(5, g.x, 0, 0)
 
-    if 'browse_height' in state['blocks']:
+    if 'block' in state.get('loading', {}):
+        win_header.addstr(0, 1, 'Loading block...', curses.A_BOLD)
+    elif 'browse_height' in state['blocks']:
         height = str(state['blocks']['browse_height'])
         if height in state['blocks']:
             blockdata = state['blocks'][height]

@@ -3,6 +3,7 @@ from collections import defaultdict, OrderedDict
 from decimal import Decimal
 from http.client import HTTPException
 from queue import Empty
+import time
 
 import global_mod as g
 import rpc
@@ -21,6 +22,23 @@ class SearchError(Exception):
 
 class Cancelled(Exception):
     pass
+
+
+def filter_candidates(node, descriptor, low, high, check_cancel):
+    """Share Core's single scan slot with the other background lookup."""
+    while True:
+        try:
+            result = node.scanblocks('start', descriptor, low, high)
+            break
+        except JSONRPCException as error:
+            if error.code != -8 or 'scan already in progress' not in str(error).lower():
+                raise
+            time.sleep(0.25)
+            check_cancel()
+    if (not result['completed'] or result['from_height'] != low
+            or result['to_height'] != high):
+        raise SearchError('Incomplete block scan. Please retry.')
+    return result['relevant_blocks']
 
 
 def transactions(activity):
@@ -80,12 +98,8 @@ def scan(node, address, emit, check_cancel, cache):
     while high >= start:
         check_cancel()
         low = max(start, high - BLOCKS_PER_SCAN + 1)
-        result = node.scanblocks('start', descriptor, low, high)
-        if (not result['completed'] or result['from_height'] != low
-                or result['to_height'] != high):
-            raise SearchError('Incomplete block scan. Press R to retry.')
         # Filter hits are only candidates. Core verifies the actual inputs/outputs.
-        candidates = result['relevant_blocks'][::-1]
+        candidates = filter_candidates(node, descriptor, low, high, check_cancel)[::-1]
         for i in range(0, len(candidates), BLOCKS_PER_BATCH):
             check_cancel()
             blocks = candidates[i:i + BLOCKS_PER_BATCH]
@@ -156,7 +170,7 @@ def _bch_unspent(node, outputs, check_cancel):
     return amounts, sorted(rows.values(), key=lambda row: row['height'], reverse=True)
 
 
-def _mempool_batch(node, txids, check_cancel):
+def mempool_batch(node, txids, check_cancel):
     try:
         return node.batch_([['getrawtransaction', txid, 1] for txid in txids])
     except JSONRPCException as error:
@@ -186,7 +200,7 @@ def _bch_mempool(node, script, amounts, emit, check_cancel):
     for start in range(0, len(txids), BLOCKS_PER_BATCH):
         check_cancel()
         batch = txids[start:start + BLOCKS_PER_BATCH]
-        results = _mempool_batch(node, batch, check_cancel)
+        results = mempool_batch(node, batch, check_cancel)
         if len(results) != len(batch):
             changed = True
         for tx in results:

@@ -27,6 +27,11 @@ def draw_window(state, rpc_queue = None, only_work_indicator = False):
         win_footer.addstr(0, 1, message[:g.x - 3], curses.A_BOLD + curses.color_pair(3))
         win_footer.refresh()
         return
+    if state['mode'] == 'tx' and ('spend' in state or state.get('tx_notice')):
+        text = state['spend']['status'] + '  (Esc:stop)' if 'spend' in state else state['tx_notice']
+        win_footer.addstr(0, 1, text[:g.x - 3], curses.A_BOLD | curses.color_pair(5))
+        win_footer.refresh()
+        return
 
     x = 1
     if not only_work_indicator:

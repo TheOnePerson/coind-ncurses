@@ -2,6 +2,7 @@
 import curses, time, math
 
 import global_mod as g
+import diagnostics
 import footer
 import os
 
@@ -12,11 +13,6 @@ def draw_window(state, old_window, rpc_queue, do_clear = True):
     if do_clear:
         old_window.clear()
         old_window.refresh()
-
-    # display load average
-    if hasattr(os, 'getloadavg'):
-        load_avg = os.getloadavg()
-        g.addstr_rjust(window, 1, "Load avg: " + "{:.2f} / {:.2f} / {:.2f}".format(*load_avg), curses.A_BOLD, 1)
 
     # pad lines are optionial - depending on window size
     padline = [1, 1, 1, 1]
@@ -31,17 +27,14 @@ def draw_window(state, old_window, rpc_queue, do_clear = True):
         padline[0] = 0
 
 
+    testnet = state.get('testnet')
+    unit = g.coin_unit_test if testnet else g.coin_unit
+    client = ''
     if 'version' in state:
-        if state['testnet'] == 1:
-            g.testnet = True;
-            color = curses.color_pair(2)
-            window.addstr(1, 1, g.rpc_deamon + " v" + state['version'] + " (TESTNET)", color + curses.A_BOLD)
-            unit = g.coin_unit_test
-        else:
-            g.testnet = False;
-            color = curses.color_pair(1)
-            window.addstr(1, 1, g.rpc_deamon + " v" + state['version'] + " ", color + curses.A_BOLD)
-            unit = g.coin_unit
+        color = curses.color_pair(2 if testnet else 1)
+        client = diagnostics.client_name(state) + (' (TESTNET)' if testnet else '')
+        client = client[:this_x // 2]
+        window.addstr(1, 1, client, color | curses.A_BOLD)
         window.addstr(0, 1, g.rpc_deamon + "-ncurses " + g.version, color + curses.A_BOLD)
 
     if 'peers' in state:
@@ -56,10 +49,15 @@ def draw_window(state, old_window, rpc_queue, do_clear = True):
         if 'unconfirmedbalance' in state:
             if state['unconfirmedbalance'] != 0:
                 balance_string += " (+" + "%0.8f" % state['unconfirmedbalance'] + " unconf)"
-        g.addstr_ljust(window, 1, balance_string, curses.A_BOLD, 0, 10, 4)
     else:
         reason = state.get('wallet_unavailable', 'wallet disabled')
-        g.addstr_ljust(window, 1, ("- " + reason + " -")[:g.x // 2], curses.A_BOLD, 0, 10, 4)
+        balance_string = "- " + reason + " -"
+    balance_x = max(this_x * 4 // 10, len(client) + 3)
+    window.addstr(1, balance_x, balance_string[:this_x - balance_x - 1], curses.A_BOLD)
+    if hasattr(os, 'getloadavg'):
+        load = "Load avg: {:.2f} / {:.2f} / {:.2f}".format(*os.getloadavg())
+        if balance_x + len(balance_string) + 2 + len(load) < this_x:
+            g.addstr_rjust(window, 1, load, curses.A_BOLD, 1)
         
     if 'mininginfo' in state:
         height = str(state['mininginfo']['blocks'])

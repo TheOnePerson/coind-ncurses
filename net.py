@@ -27,7 +27,9 @@ def draw_window(state, old_window, rpc_queue=None):
 
         index += 1
 
-    if sent_deltas:
+    if not sent_deltas:
+        window.addstr(0, 1, 'Collecting network samples...', curses.A_BOLD)
+    else:
         chart_height = window_height - 2
         plot_height = chart_height // 2
         chart_width = window_width - 11

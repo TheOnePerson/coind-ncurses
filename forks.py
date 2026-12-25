@@ -18,8 +18,8 @@ def draw_window(state, window, rpc_queue=None):
         draw_tips(state)
 
     else:
-        if rpc_queue.qsize() > 0:
-            g.addstr_cjust(win_header, 0, "...waiting for chain tip information being processed...", curses.A_BOLD + curses.color_pair(3))
+        if 'forks' in state.get('loading', {}):
+            win_header.addstr(0, 1, 'Loading chain tips...', curses.A_BOLD)
         else:
             win_header.addstr(0, 1, "no chain tip information loaded.", curses.A_BOLD + curses.color_pair(3))
             win_header.addstr(1, 1, "press 'F' to refresh", curses.A_BOLD)

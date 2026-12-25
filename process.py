@@ -40,6 +40,37 @@ def _wallet_text(text):
     return plain.encode('ascii', 'replace').decode('ascii')
 
 
+def load_view(state, rpc_queue, refresh=False, addresses=False):
+    """Fetch missing lists on entry, preserving cached selections until a refresh."""
+    if rpc_queue is None or state.get('online') is False:
+        return
+    mode = state['mode']
+    if mode == 'peers':
+        peers.refresh(state, rpc_queue)
+        return
+    if mode in state.get('loading', {}):
+        return
+    if mode == 'wallet' and (refresh or 'wallet' not in state):
+        rpc_queue.put('getwalletinfo')
+        request = 'listreceivedbyaddress' if addresses else 'listsinceblock'
+    elif mode == 'mempool' and (refresh or 'mempool' not in state):
+        request = 'getrawmempool'
+    elif mode == 'forks' and (refresh or 'chaintips' not in state):
+        request = 'getchaintips'
+    elif mode == 'block':
+        blocks = state['blocks']
+        height = blocks.get('browse_height', state.get('mininginfo', {}).get('blocks'))
+        if height is not None:
+            blocks['browse_height'] = height
+            if str(height) in blocks:
+                return
+        request = {'getblockhash': height} if height is not None else 'getbestblockhash'
+    else:
+        return
+    state.setdefault('loading', {})[mode] = request if isinstance(request, str) else 'getblockhash'
+    rpc_queue.put(request)
+
+
 def resize(s, state, window, rpc_queue):
     if state['mode'] == 'tx':
         tx.draw_window(state, window, rpc_queue)
@@ -70,6 +101,9 @@ def resize(s, state, window, rpc_queue):
 def getnetworkinfo(s, state, window, rpc_queue):
     version = s['getnetworkinfo']['version']
     state['subversion'] = s['getnetworkinfo'].get('subversion')
+    if 'getnetworkinfo' in state.get('diagnostics', {}):
+        # A reconnect may be the first report from an upgraded node.
+        state['diagnostics']['getnetworkinfo'] = s['getnetworkinfo']
     if g.coinmode == 'BTC' and version >= 220000:
         state['version'] = '%d.%d.%d' % (version // 10000, version // 100 % 100, version % 100)
     else:
@@ -92,6 +126,7 @@ def getbalance(s, state, window):
         g.modes.insert(1, 'wallet')
 
 def wallet_unavailable(s, state, window, rpc_queue):
+    state.get('loading', {}).pop('wallet', None)
     g.wallet_support = False
     if 'wallet' in g.modes:
         g.modes.remove('wallet')
@@ -103,6 +138,11 @@ def wallet_unavailable(s, state, window, rpc_queue):
         monitor.draw_window(state, window, rpc_queue)
 
 def rpc_error(s, state, window, rpc_queue):
+    for mode, method in list(state.get('loading', {}).items()):
+        if method == s.get('failed_request'):
+            del state['loading'][mode]
+            if mode != state['mode']:
+                return  # The user has already moved on to another page.
     state['rpc_error'] = s['rpc_error']
     if state['mode'] == 'wallet' and 'wallet' in state:
         state.pop('newtransaction', None)
@@ -113,28 +153,25 @@ def rpc_error(s, state, window, rpc_queue):
 
 def getblock(s, state, window, rpc_queue=None):
     height = s['getblock']['height']
-
+    queried = s['getblock'].pop('queried', False)
+    if queried:
+        state.get('loading', {}).pop('block', None)
+        state['blocks'].setdefault('browse_height', height)
     state['blocks'][str(height)] = s['getblock']
-
-    if state['mode'] == "home":
-        #monitor.draw_window(state, window, rpc_queue)
-        pass
     if state['mode'] == "block":
-        if 'queried' in s['getblock']:
-            state['blocks'][str(height)].pop('queried')
+        if queried:
             state['blocks']['browse_height'] = height
             state['blocks']['offset'] = 0
             state['blocks']['cursor'] = 0
+        if state['blocks'].get('browse_height') == height:
             block.draw_window(state, window, rpc_queue)
 
 def getrawmempool(s, state, window, rpc_queue = None):
-    state['mempool'] = {}
-    state['mempool']['transactions'] = s['getrawmempool']
-    state['mempool']['num_transactions'] = len(s['getrawmempool'])
+    state.get('loading', {}).pop('mempool', None)
+    state['mempool'] = dict(transactions=s['getrawmempool'], num_transactions=len(s['getrawmempool']),
+                            offset=0, cursor=0)
 
     if state['mode'] == "mempool":
-        state['mempool']['offset'] = 0
-        state['mempool']['cursor'] = 0
         mempool.draw_window(state, window, rpc_queue)
 
 def coinbase(s, state, window):
@@ -191,6 +228,7 @@ def getpeerinfo(s, state, window, rpc_queue):
         peers.draw_window(state, window, rpc_queue)
 
 def getchaintips(s, state, window, rpc_queue):
+    state.get('loading', {}).pop('forks', None)
     state['chaintips'] = s['getchaintips']
     state['chaintips_offset'] = 0
     if state['mode'] == 'forks':
@@ -259,6 +297,7 @@ def watch_only(entry, state):
 
 
 def listsinceblock(s, state, window, rpc_queue):
+    state.get('loading', {}).pop('wallet', None)
     data = s['listsinceblock']
     data.setdefault('verbose', state.get('wallet', {}).get('verbose', 0))
     data.update(cursor=0, offset=0, mode='tx')
@@ -339,6 +378,7 @@ def wallet_transaction_lines(state):
 
 
 def listreceivedbyaddress(s, state, window, rpc_queue):
+    state.get('loading', {}).pop('wallet', None)
     data = state['wallet']
     previous = data.get('addresses', [])
     selected = None
@@ -391,6 +431,34 @@ def wallet_address_lines(state):
 def lastblocktime(s, state, window):
     state['lastblocktime'] = s['lastblocktime']
 
+
+def spend_result(event, state, window, rpc_queue):
+    active = state.get('spend')
+    if not active or active['id'] != event['spend_result']:
+        return  # The user stopped this lookup or chose a different output.
+    if 'status' in event:
+        active['status'] = event['status']
+    else:
+        state.pop('spend')
+        if 'error' in event:
+            state['rpc_error'] = event['error']
+        elif event['transaction'] is None:
+            detail = state['tx']
+            output = detail['outputs'][detail['out_cursor']]
+            output['spent'] = False
+            detail.pop('wrap_width', None)
+            state['tx_notice'] = 'Output {} is unspent (UTXO).'.format(output['n'])
+            tx.draw_outputs(state)
+        else:
+            state.pop('pending_txid', None)
+            txid(event['transaction'], state, window, rpc_queue)
+            return
+    footer.draw_window(state, rpc_queue)
+
+
+_TX_POSITION = ('mode', 'cursor', 'offset', 'out_cursor', 'out_offset')
+
+
 def txid(s, state, window, rpc_queue):
     navigation = s.get('_navigation', {})
     search = state.get('address_search', {})
@@ -409,6 +477,7 @@ def txid(s, state, window, rpc_queue):
         if 'tx' in state:
             state['tx']['loaded'] = 1
         return
+    focus_output = state.pop('focus_output', None)
     if s['size'] < 0:
         if 'tx' in state:
             state['tx']['loaded'] = 1
@@ -418,12 +487,22 @@ def txid(s, state, window, rpc_queue):
         return False
 
     previous = state.get('tx', {})
+    history = state.get('txid_history', [])
+    # When arriving from a child (Enter on an input, or J), the link back
+    # is already known. The lookup worker will revalidate it before use.
+    outputs = [dict(output) for output in s['vout'] if 'value' in output]
+    if previous.get('blockhash'):
+        spent = {vin['vout'] for vin in previous['vin'] if vin.get('txid') == s['txid']}
+        for output in outputs:
+            if output['n'] in spent:
+                output['spender'] = dict(txid=previous['txid'], blockhash=previous['blockhash'])
     state['tx'] = {
         'txid': s['txid'],
         'vin': [],
-        'outputs': [],
+        'outputs': outputs,
         'cursor': 0,
         'offset': 0,
+        'out_cursor': 0,
         'out_offset': 0,
         'loaded': 1,
         'mode': 'inputs',
@@ -431,8 +510,16 @@ def txid(s, state, window, rpc_queue):
         'verbose': s.get('verbose', False),
     }
     if navigation.get('notrack') and previous.get('txid') == s['txid']:
-        for key in ('mode', 'cursor', 'offset', 'out_offset'):
-            state['tx'][key] = previous[key]
+        state['tx'].update({key: previous[key] for key in _TX_POSITION})
+    elif navigation.get('history_back') and len(history) > 1 and history[-2]['txid'] == s['txid']:
+        state['tx'].update(history[-2].get('position', {}))
+    elif 'focus_input' in navigation:
+        state['tx']['cursor'] = navigation['focus_input']
+    elif focus_output is not None:
+        for index, output in enumerate(state['tx']['outputs']):
+            if output['n'] == focus_output:
+                state['tx'].update(mode='outputs', out_cursor=index)
+                break
 
     for vin in s['vin']:
         if 'coinbase' in vin:
@@ -443,23 +530,7 @@ def txid(s, state, window, rpc_queue):
             else:
                 state['tx']['vin'].append({'txid': vin['txid'], 'vout': vin['vout']})
 
-    state['tx']['total_outputs'] = 0
-    for vout in s['vout']:
-        if 'value' in vout:
-            buffer_string = "% 3d" % vout['n'] + "."
-            buffer_string += "% 14.8f" % vout['value'] + ": " + tx.output_destination(vout['scriptPubKey'])
-
-            if 'confirmations' in s:
-                if 'spent' in vout:
-                    if vout['spent'] == 'confirmed':
-                        buffer_string += " [SPENT]"
-                    elif vout['spent'] == 'unconfirmed':
-                        buffer_string += " [UNCONFIRMED SPEND]"
-                    else:
-                        buffer_string += " [UNSPENT]"
-
-            state['tx']['total_outputs'] += vout['value']
-            state['tx']['outputs'].append(buffer_string)
+    state['tx']['total_outputs'] = sum(output['value'] for output in state['tx']['outputs'])
 
     if 'total_inputs' in s:
         state['tx']['total_inputs'] = s['total_inputs']
@@ -491,6 +562,9 @@ def txid(s, state, window, rpc_queue):
             if history and history[-1]['txid'] == s['txid']:
                 history[-1] = entry
             else:
+                if history and previous.get('txid') == history[-1]['txid']:
+                    history[-1]['position'] = {key: previous[key] for key in _TX_POSITION}
+                    history[-1]['verbose'] = previous['verbose']
                 history.append(entry)
                 del history[:-100]
         tx.draw_window(state, window, rpc_queue)
@@ -512,17 +586,11 @@ def connection(event, state, window, rpc_queue):
         state.update(session=event['session'], updated=event['updated'])
         state.pop('connection_error', None)
         state.pop('retry_at', None)
-        if changed and rpc_queue is not None:
-            mode = state['mode']
-            if mode == 'wallet':
-                rpc_queue.put('getwalletinfo')
-                rpc_queue.put('listreceivedbyaddress' if state.get('wallet', {}).get('mode') == 'addresses'
-                              else 'listsinceblock')
-            elif mode == 'peers':
-                peers.refresh(state, rpc_queue)
-            elif mode in ('mempool', 'forks'):
-                rpc_queue.put({'mempool': 'getrawmempool', 'forks': 'getchaintips'}[mode])
+        if changed:
+            load_view(state, rpc_queue, refresh=True,
+                      addresses=state.get('wallet', {}).get('mode') == 'addresses')
     else:
+        state.pop('loading', None)
         state.update(connection_error=event['error'], retry_at=event['retry_at'])
         state.pop('rpc_error', None)
         state.pop('newtransaction', None)
@@ -576,6 +644,7 @@ def queue(state, window, interface_queue, rpc_queue=None):
         elif 'listreceivedbyaddress' in s: listreceivedbyaddress(s, state, window, rpc_queue)
         elif 'lastblocktime' in s: lastblocktime(s, state, window)
         elif 'txid' in s: txid(s, state, window, rpc_queue)
+        elif 'spend_result' in s: spend_result(s, state, window, rpc_queue)
         elif 'address_result' in s: tx_search.receive(state, s)
         elif 'sendtoaddress' in s: sendtoaddress(s, state, window, rpc_queue)
         elif 'console_commands' in s: state['console']['commands'] = s['console_commands']

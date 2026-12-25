@@ -149,8 +149,12 @@ def transaction(rpc, request, core_version):
         if all('prev_tx' in vin for vin in tx['vin']):
             tx['total_inputs'] = sum(vin['prev_tx']['value'] for vin in tx['vin'])
 
-    if verbose and tx.get('confirmations', 0) > 0:
-        for vout in tx['vout']:
+    for vout in tx['vout']:
+        script = vout.get('scriptPubKey', {})
+        if script.get('type') == 'nulldata' or script.get('hex', '')[:2].lower() == '6a':
+            # OP_RETURN never enters the UTXO set. A null gettxout is not a spend.
+            vout['spent'] = 'unspendable'
+        elif verbose and tx.get('confirmations', 0) > 0:
             if rpc.gettxout(tx['txid'], vout['n'], False) is None:
                 vout['spent'] = 'confirmed'
             elif rpc.gettxout(tx['txid'], vout['n'], True) is None:
@@ -294,6 +298,8 @@ def handle_request(rpc, interface_queue, s, core_version, blockcount, wallet_cac
             interface_queue.put({'rpc_error': 'Invalid console command or argument.'})
             return
         interface_queue.put({'consolecommand': command, 'consoleresponse': result})
+    elif 'getbestblockhash' in s:
+        getblock(rpc, interface_queue, rpc.getbestblockhash(), queried=True)
     elif 'getblockhash' in s or 'getblock' in s:
         getblock(rpc, interface_queue, s.get('getblockhash', s.get('getblock')), queried=True)
     elif 'txid' in s:
@@ -461,7 +467,8 @@ def _session(rpc, interface_queue, rpc_queue, cfg, session):
                     # The automatic poll may finish after the user has left Peers.
                     interface_queue.put({'getpeerinfo': None, 'error': str(error)})
                 else:
-                    interface_queue.put({'rpc_error': str(error)})
+                    method = request if isinstance(request, str) else next(iter(request), None)
+                    interface_queue.put({'rpc_error': str(error), 'failed_request': method})
         except (JSONRPCException, OSError, HTTPException, ValueError):
             if isinstance(request, dict) and any(k in request for k in (
                     'consolecommand', 'sendtoaddress', 'getnewaddress', 'backupwallet',

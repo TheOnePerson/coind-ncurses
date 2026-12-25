@@ -16,6 +16,7 @@ import global_mod as g
 import interface
 import process
 import rpc
+import spend_search
 from logview import LogView
 from anycoinrpc.authproxy import JSONRPCException
 
@@ -133,6 +134,7 @@ class Regtest(unittest.TestCase):
         other = node.getnewaddress()
         first = node.generatetoaddress(1, source)[0]
         coinbase = node.getblock(first)['tx'][0]
+        point = dict(txid=coinbase, vout=0, blockhash=first, script=node.validateaddress(source)['scriptPubKey'])
         node.generatetoaddress(100, other)
         raw = node.createrawtransaction([{'txid': coinbase, 'vout': 0}],
                                         {source: 20, other: 29.9999})
@@ -155,6 +157,10 @@ class Regtest(unittest.TestCase):
                 self.assertEqual([r['txid'] for r in rows], [spend, coinbase])
                 self.assertEqual([r['net'] for r in rows], [-30, 50])
                 self.assertEqual(rows[1]['blockhash'], first)
+                with patch.object(g, 'coinmode', 'BTC'):
+                    child = spend_search.lookup(node, point, lambda *_: None, lambda: None)
+                self.assertEqual(child['txid'], spend)
+                self.assertEqual(child['_navigation']['focus_input'], 0)
                 self.assertIn('time', rows[1])
                 if number == 1:
                     self.assertIsNone(rows[0]['height'])

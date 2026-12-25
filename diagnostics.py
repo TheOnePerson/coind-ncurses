@@ -354,9 +354,10 @@ def _tor_rows(net, tor, online):
         yield 'Onion address ' + address, 0
 
 
-def _client(net, state):
+def client_name(state):
     # The executable name (used for /proc and PID files) is shared by several
     # clients. Use the node's own user agent, omitting comments such as EB32.0.
+    net = state.get('diagnostics', {}).get('getnetworkinfo') or {}
     agent = net.get('subversion') or state.get('subversion') or ''
     match = re.match(r'^/?([^:/()]+):v?([0-9][\w.+-]*)', agent)
     if not match:
@@ -377,7 +378,7 @@ def status_rows(state):
     when = state.get('diagnostics_time')
     stamp = time.strftime('%H:%M:%S', time.localtime(when)) if when else 'no sample yet'
     yield 'RPC %-7s   %s   %s   Uptime %s' % (
-        'online' if online else 'offline', _client(net, state),
+        'online' if online else 'offline', client_name(state),
         chain.get('chain', '?'), duration(data.get('uptime'))), 1 if online else 3
     yield 'Last snapshot %s%s' % (stamp, '  (cached)' if not online and when else ''), 0
     if not online:

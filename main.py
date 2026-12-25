@@ -9,6 +9,8 @@
 ###############################################################################
 
 import multiprocessing, argparse, signal, sys
+from queue import Queue
+from threading import Thread
 
 if sys.version_info[0] < 3:
     sys.exit("coind-ncurses requires Python 3. Detected Python %s (%s). "
@@ -20,6 +22,7 @@ import rpc
 import interface
 import config
 import address_search
+import spend_search
 import diagnostics
 
 def interrupt_signal(signal, frame):
@@ -89,11 +92,15 @@ if __name__ == '__main__':
                                                   args=(interface_queue, search_queue, cfg, g.coinmode))
         search_process.daemon = True
         search_process.start()
+    # Following an output must not replace an address scan that is still running.
+    spend_queue = Queue()
+    Thread(target=spend_search.loop, args=(interface_queue, spend_queue, cfg), daemon=True).start()
     try:
         options = diagnostics.options(cfg, args.logfile, args.journal, config=args.config,
                                       blocksdir=args.blocksdir)
-        interface.main(interface_queue, rpc_queue, search_queue, options)
+        interface.main(interface_queue, rpc_queue, search_queue, options, spend_queue)
     finally:
+        spend_queue.put(None)
         if search_queue is not None:
             search_queue.put(None)
             search_process.join(timeout=2)

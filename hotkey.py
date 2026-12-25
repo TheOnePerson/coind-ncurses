@@ -4,6 +4,7 @@ from functools import partial
 
 import global_mod as g
 import getstr
+import process
 import tx
 import tx_search
 import block
@@ -18,10 +19,8 @@ import footer
 import debug_view
 import splash
 
-def change_mode(state, window, mode, rpc_queue=None):
-    try:
-        g.modes.index(mode)
-    except ValueError:
+def change_mode(state, window, mode, rpc_queue=None, refresh=False):
+    if mode not in g.modes:
         return False
 
     if mode == 'debug' and state['mode'] != 'debug':
@@ -29,13 +28,13 @@ def change_mode(state, window, mode, rpc_queue=None):
     if state['mode'] == 'debug' and mode != 'debug':
         debug_view.leave(state)
     state['mode'] = mode
+    process.load_view(state, rpc_queue, refresh=refresh)
 
     if mode == 'home':
         monitor.draw_window(state, window, rpc_queue)
     elif mode == 'tx':
         tx.draw_window(state, window, rpc_queue)
     elif mode == 'peers':
-        peers.refresh(state, rpc_queue)
         peers.draw_window(state, window, rpc_queue)
     elif mode == 'wallet':
         wallet.draw_window(state, window, rpc_queue)
@@ -52,29 +51,15 @@ def change_mode(state, window, mode, rpc_queue=None):
     elif mode == 'debug':
         debug_view.draw_window(state, window, rpc_queue)
     
-def key_left(state, window, rpc_queue):
-    try:
-        index = g.modes.index(state['mode']) - 1
-        if index < 0:
-            index = len(g.modes) - 2
-        change_mode(state, window, g.modes[index], rpc_queue)
-    except:
-        pass
-
-def key_right(state, window, rpc_queue):
-    try:
-        index = g.modes.index(state['mode']) + 1
-        if index > len(g.modes) - 2: # last index item is 'quit'
-            index = 0
-        change_mode(state, window, g.modes[index], rpc_queue)
-    except:
-        pass
+def step_mode(state, window, rpc_queue, direction):
+    pages = [mode for mode in g.modes if mode != 'quit']
+    if state['mode'] in pages:
+        index = (pages.index(state['mode']) + direction) % len(pages)
+        change_mode(state, window, pages[index], rpc_queue)
 
 def key_w(state, window, rpc_queue):
     if g.wallet_support:
-        rpc_queue.put('getwalletinfo')
-        rpc_queue.put('listsinceblock')
-        change_mode(state, window, 'wallet', rpc_queue)
+        change_mode(state, window, 'wallet', rpc_queue, refresh=True)
 
 def key_a(state, window, rpc_queue):
     if state['mode'] == 'wallet':
@@ -109,12 +94,10 @@ def key_p(state, window, rpc_queue):
     change_mode(state, window, 'peers', rpc_queue)
 
 def key_m(state, window, rpc_queue):
-    rpc_queue.put('getrawmempool')
-    change_mode(state, window, 'mempool', rpc_queue)
+    change_mode(state, window, 'mempool', rpc_queue, refresh=True)
 
 def key_f(state, window, rpc_queue):
-    rpc_queue.put('getchaintips')
-    change_mode(state, window, 'forks', rpc_queue)
+    change_mode(state, window, 'forks', rpc_queue, refresh=True)
 
 def _transaction_list(state):
     if tx_search.visible(state):
@@ -167,7 +150,7 @@ def key_g(state, window, rpc_queue, shift=False):
         listing, rows, draw = _transaction_list(state)
         _jump_to_transaction(state, rpc_queue, listing, len(rows), draw)
     elif state['mode'] == 'tx':
-        tx.draw_input_window(state, window, rpc_queue)
+        tx.draw_input_window(state, window, rpc_queue, allow_row=not shift)
     elif state['mode'] in ('mempool', 'block'):
         listing, txids, draw = _transaction_list(state)
         if state['mode'] == 'block' and (shift or txids is None):
@@ -253,6 +236,8 @@ def list_edge(state, window, rpc_queue, end=False):
             draw(state, center=True)
     elif state['mode'] == 'wallet' and 'wallet' in state:
         wallet.scroll(state, 1 if end else -1, edge=True)
+    elif state['mode'] == 'tx':
+        tx.scroll(state, 1 if end else -1, edge=True)
 
 
 def scroll_down(state, window, rpc_queue):
@@ -346,12 +331,24 @@ def load_transaction(state, window, rpc_queue):
         return
     if state['mode'] == 'tx':
         detail = state.get('tx', {})
-        if detail.get('mode') == 'inputs' and detail.get('loaded') and detail.get('vin'):
+        if not detail.get('loaded') or state.get('pending_txid'):
+            return
+        if detail['mode'] == 'outputs':
+            tx.follow_output(state)
+            footer.draw_window(state, rpc_queue)
+        elif detail['vin']:
             source = detail['vin'][detail['cursor']]
             if 'txid' in source:
                 detail['loaded'] = 0
-                tx.request(state, rpc_queue, {'txid': source['txid']})
-                footer.draw_window(state, rpc_queue)
+                request = {'txid': source['txid']}
+                for entry in reversed(state.get('txid_history', [])):
+                    if entry['txid'] == source['txid'] and entry.get('blockhash'):
+                        request['blockhash'] = entry['blockhash']
+                        break
+                tx.request(state, rpc_queue, request, focus_output=source['vout'])
+            elif 'coinbase' in source:
+                state['tx_notice'] = 'A coinbase input has no previous transaction.'
+            footer.draw_window(state, rpc_queue)
         return
 
     if state['mode'] == 'wallet':
@@ -428,8 +425,8 @@ def key_j(state, window, rpc_queue, step=1):
 
 
 keymap = {
-    curses.KEY_LEFT: key_left,
-    curses.KEY_RIGHT: key_right,
+    curses.KEY_LEFT: partial(step_mode, direction=-1),
+    curses.KEY_RIGHT: partial(step_mode, direction=1),
     curses.KEY_DOWN: scroll_down,
     curses.KEY_UP: scroll_up,
     curses.KEY_PPAGE: scroll_up_page,
@@ -440,6 +437,7 @@ keymap = {
 
     curses.KEY_ENTER: load_transaction,
     ord('\n'): load_transaction,
+    ord('\r'): load_transaction,
 
     ord('w'): key_w,
     ord('W'): key_w,
@@ -506,12 +504,21 @@ modemap = {
 
 def check(state, window, rpc_queue):
     key = window.getch()
-    if key < 0:
+    if key < 0 or key == curses.KEY_RESIZE:
         return False
     if key == 27 and state.pop('uncertain_result', False):
         footer.draw_window(state, rpc_queue)
         return False
-    if state.pop('rpc_error', None):
+    if 'spend' in state and (key in keymap or key in modemap or key in map(ord, 'qQdD')):
+        if key in (curses.KEY_ENTER, 10, 13):
+            return False
+        tx.cancel_spend(state)
+        footer.draw_window(state, rpc_queue)
+        if key == 27:
+            return False
+    if 'rpc_error' in state or 'tx_notice' in state:
+        state.pop('rpc_error', None)
+        state.pop('tx_notice', None)
         footer.draw_window(state, rpc_queue)
 
     if key in (ord('q'), ord('Q')):

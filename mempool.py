@@ -10,20 +10,14 @@ def draw_window(state, window, rpc_queue=None):
     window.refresh()
     win_header = curses.newwin(1, g.x, 0, 0)
 
-    if 'mempool' in state:
-        if 'num_transactions' in state['mempool']:
-            height = state['mempool']['num_transactions']
-            if height > 0:
-                win_header.addstr(0, 1, "Transactions in mempool: " + "{:,d}".format(int(height)), curses.A_BOLD)
-                draw_transactions(state)
-            else:
-                win_header.addstr(0, 1, "No transactions in mempool - yet...", curses.A_BOLD)
-
-        else:
-            if rpc_queue.qsize() > 0:
-                g.addstr_cjust(win_header, 0, "...waiting for mempool information being processed...", curses.A_BOLD + curses.color_pair(3))
-            else:
-                win_header.addstr(0, 1, "no mempool information loaded.", curses.A_BOLD + curses.color_pair(3))
+    count = state.get('mempool', {}).get('num_transactions')
+    if count:
+        win_header.addstr(0, 1, 'Transactions in mempool: {:,d}'.format(count), curses.A_BOLD)
+        draw_transactions(state)
+    elif count == 0:
+        win_header.addstr(0, 1, "No transactions in mempool - yet...", curses.A_BOLD)
+    elif 'mempool' in state.get('loading', {}):
+        win_header.addstr(0, 1, 'Loading mempool...', curses.A_BOLD)
     else:
         win_header.addstr(0, 1, "no mempool information loaded.", curses.A_BOLD + curses.color_pair(3))
         win_header.addstr(0, 32, "press 'M' to load mempool data.", curses.A_BOLD)

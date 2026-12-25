@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-import curses, sys, time
+import curses, sys, textwrap, time
 
 import global_mod as g
 
@@ -13,24 +13,48 @@ import debug_view
 import footer
 import rpc
 
-def check_window_size(interface_queue, state, window, min_y, min_x, max_y, max_x):
-    # TODO: use SIGWINCH interrupt
-    if (state['y'], state['x']) != window.getmaxyx():
-        new_y, new_x = window.getmaxyx()
+MIN_WIDTH, MIN_HEIGHT = 79, 11
 
-        if (new_y < min_y) or (new_x < min_x):
-            interface_queue.put({ 'stop': "Window is too small - must be at least " + str(min_x) + "x" + str(min_y)})
 
-        if new_y > max_y: new_y = max_y
-        if new_x > max_x: new_x = max_x
+def _size_warning(window, height, width):
+    window.erase()
+    size = '{}x{}'.format(MIN_WIDTH, MIN_HEIGHT)
+    # Leave the last column free, including on a one-line terminal.
+    if height and width > 1:
+        for message in (
+            ("Window is too small - must be at least {}.".format(size),
+             "Please enlarge window or press 'Q' to quit."),
+            ("Enlarge window to {} or press Q to quit.".format(size),),
+            ("{}  Q:quit".format(size),),
+            ("Q:quit",),
+        ):
+            lines = [line for part in message for line in textwrap.wrap(part, width - 1)]
+            if len(lines) <= height:
+                break
+        top = max(0, (height - len(lines)) // 2)
+        for i, line in enumerate(lines[:height]):
+            window.addstr(top + i, (width - len(line)) // 2, line, curses.A_BOLD)
+    window.refresh()
 
-        if (state['y'], state['x']) != (new_y, new_x): # initialized
-            interface_queue.put({'resize': 1})
 
-        state['x'] = new_x
-        state['y'] = new_y
-        g.x = new_x
-        g.y = new_y
+def check_window_size(state, window, rpc_queue):
+    height, width = window.getmaxyx()
+    valid = height >= MIN_HEIGHT and width >= MIN_WIDTH
+    if (height, width) == state.get('terminal_size'):
+        return valid
+    state['terminal_size'] = (height, width)
+    if not valid:
+        _size_warning(window, height, width)
+        return False
+
+    # Redraw even when the previous valid size was exactly the same.
+    state['x'] = g.x = min(width, 130)
+    state['y'] = g.y = min(height, 80)
+    if state['mode'] == 'splash':
+        splash.draw_window(state, window, rpc_queue)
+    else:
+        process.resize({}, state, window, rpc_queue)
+    return True
 
 def init_curses():
     window = curses.initscr()
@@ -68,7 +92,11 @@ def init_state():
 def loop(state, window, interface_queue, rpc_queue):
     next_tick = 0
     while 1:
-        check_window_size(interface_queue, state, window, 11, 79, 80, 130) # min_y, min_x, max_y, max_x
+        if not check_window_size(state, window, rpc_queue):
+            # Keep RPC replies queued until their handlers can draw safely.
+            if window.getch() in (ord('q'), ord('Q')):
+                return False
+            continue
         error_message = process.queue(state, window, interface_queue, rpc_queue)
         if error_message:
             return error_message # ends if stop command sent by rpc
@@ -91,16 +119,16 @@ def loop(state, window, interface_queue, rpc_queue):
 
     return False
 
-def main(interface_queue, rpc_queue, search_queue=None, debug_options=None):
+def main(interface_queue, rpc_queue, search_queue=None, debug_options=None, spend_queue=None):
     window = init_curses()
     error_message = False
     state = init_state()
     try:
         state['search_queue'] = search_queue
+        state['spend_queue'] = spend_queue
         state['online'] = False
         state['debug_options'] = debug_options or {}
         rpc_queue = rpc.SessionQueue(rpc_queue, state)
-        splash.draw_window(state, window, rpc_queue)
         error_message = loop(state, window, interface_queue, rpc_queue)
     finally: # restore sane terminal state, end RPC thread
         curses.nocbreak()

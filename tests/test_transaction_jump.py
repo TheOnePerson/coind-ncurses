@@ -344,6 +344,146 @@ class TransactionJumpTests(unittest.TestCase):
         self.assertEqual(self.state['tx']['txid'], self.ids[236])
         self.assertEqual(len(self.state['txid_history']), 1)
 
+    def detail(self):
+        self.state.update(mode='tx', spend_queue=Queue(), tx_origin='block')
+        data = dict(txid='origin', blockhash='block42', size=500, confirmations=8,
+                    vin=[dict(txid=tid, vout=i) for i, tid in enumerate(self.ids[:12])],
+                    vout=[dict(n=i, value=1, scriptPubKey=dict(address='bc1p' + 'x' * 58, hex='aa'))
+                          for i in range(10)])
+        process.txid(data, self.state, self.screen, self.out)
+        return data
+
+    def test_select_outputs_by_row_and_keep_logical_selection_across_wraps(self):
+        self.detail()
+        d = self.state['tx']
+        self.press(curses.KEY_END)
+        self.assertEqual(d['cursor'], 11)
+        self.press(curses.KEY_HOME)
+        self.assertEqual(d['cursor'], 0)
+        self.press('g', '6\n')
+        self.assertEqual(d['cursor'], 5)
+        self.windows[3].addstr.assert_any_call(2, 1, 'v')
+        self.windows[3].addstr.assert_any_call(2, 2, '>', ANY)
+        self.press('\t')
+        self.press(curses.KEY_DOWN)
+        self.assertEqual((d['out_cursor'], d['out_offset']), (1, 2))
+        win = self.windows[6]
+        win.addstr.assert_any_call(1, 1, '^')
+        win.addstr.assert_any_call(1, 2, '>', ANY)
+        win.addstr.assert_any_call(2, 1, 'v')
+        self.press(curses.KEY_END)
+        self.assertEqual(d['out_cursor'], 9)
+        self.press(curses.KEY_HOME)
+        self.assertEqual((d['out_cursor'], d['out_offset']), (0, 0))
+        self.press('g', '7\n')
+        self.assertEqual(d['out_cursor'], 6)
+        self.press('g', '11\n')
+        self.assertIn('Invalid row', self.state['rpc_error'])
+        self.assertEqual(d['out_cursor'], 6)
+        self.press('g', '\x1b')
+        self.state.update(x=130, y=24)
+        g.x, g.y = 130, 24
+        process.resize({}, self.state, self.screen, self.out)
+        self.assertEqual((d['cursor'], d['out_cursor']), (5, 6))
+        self.press('\r')
+        item = self.state['spend_queue'].get_nowait()
+        self.assertEqual(item, dict(id=1, txid='origin', blockhash='block42', vout=6, script='aa'))
+        self.assertTrue(self.out.empty())
+
+    def test_follow_spend_and_history_restore_both_panes_and_origin(self):
+        data = self.detail()
+        self.press('g', '8\n')
+        self.press('\t')
+        self.press('g', '6\n')
+        before = self.state['tx']
+        self.press('\n')
+        lookup = self.state['spend_queue'].get_nowait()
+        self.assertEqual(lookup['vout'], 5)
+        child = dict(txid='child', size=193, blockhash='block44', vout=[],
+                     vin=[dict(txid='unrelated', vout=i) for i in range(5)] + [dict(txid='origin', vout=5)],
+                     _navigation=dict(focus_input=5))
+        events = Queue()
+        events.put(dict(spend_result=lookup['id'], transaction=child))
+        process.queue(self.state, self.screen, events, self.out)
+        detail = self.state['tx']
+        self.assertEqual((detail['txid'], detail['mode'], detail['cursor']), ('child', 'inputs', 5))
+        self.assertEqual([r['txid'] for r in self.state['txid_history']], ['origin', 'child'])
+        self.press('j')
+        request = self.out.get_nowait()
+        self.assertEqual(request['blockhash'], 'block42')
+        process.txid(dict(data, _navigation=request), self.state, self.screen, self.out)
+        for field in ('mode', 'cursor', 'offset', 'out_cursor', 'out_offset'):
+            self.assertEqual(self.state['tx'][field], before[field])
+        self.assertEqual(len(self.state['txid_history']), 1)
+        self.assertEqual(self.state['tx']['outputs'][5]['spender'], dict(txid='child', blockhash='block44'))
+        self.press(27)
+        self.assertEqual(self.state['mode'], 'block')
+
+    def test_paging_over_tall_script_shows_every_line_in_both_directions(self):
+        data = self.detail()
+        data['vout'] = [dict(n=i, value=1, scriptPubKey=dict(asm='a' * n))
+                        for i, n in enumerate((5, 5, 5, 58, 140, 400, 40))]
+        process.txid(data, self.state, self.screen, self.out)
+        self.press('\t')
+        detail = self.state['tx']
+        for key in (curses.KEY_NPAGE, curses.KEY_PPAGE, curses.KEY_DOWN, curses.KEY_UP):
+            with self.subTest(key=key):
+                seen = set()
+                count = len(detail['vout_string'])
+                for _ in range(count + 1):
+                    offset = detail['out_offset']
+                    seen.update((offset, offset + 1))
+                    self.press(key)
+                self.assertEqual(seen, set(range(count)))
+        self.press('g', '6\n')
+        self.press(curses.KEY_NPAGE)
+        self.press('\n')
+        self.assertEqual(self.state['spend_queue'].get_nowait()['vout'], 5)
+
+    def test_enter_on_input_focuses_correct_previous_output_and_verbose_preserves_it(self):
+        data = self.detail()
+        self.press('g', '8\n')
+        self.press('\n')
+        request = self.out.get_nowait()
+        data = dict(data, txid=request['txid'], _navigation=request)
+        process.txid(data, self.state, self.screen, self.out)
+        self.assertEqual(self.state['tx']['mode'], 'outputs')
+        self.assertEqual(self.state['tx']['out_cursor'], 7)
+        self.press('v')
+        verbose = self.out.get_nowait()
+        process.txid(dict(data, verbose=True, _navigation=verbose), self.state, self.screen, self.out)
+        self.assertEqual(self.state['tx']['out_cursor'], 7)
+        self.assertEqual(len(self.state['txid_history']), 2)
+
+    def test_cancel_spend_ignore_late_result_unspent_and_missing_block_preserve_history(self):
+        self.detail()
+        self.press('\t')
+        self.press('\n')
+        queue = self.state['spend_queue']
+        request = queue.get_nowait()
+        self.press('\n')
+        self.assertTrue(queue.empty())
+        process.spend_result(dict(spend_result=request['id'], status='Scanning blocks'), self.state,
+                             self.screen, self.out)
+        self.assertIn('Esc:stop', self.windows[10].addstr.call_args.args[2])
+        self.press(27)
+        self.assertEqual(queue.get_nowait(), dict(cancel=request['id']))
+        self.assertEqual(self.state['mode'], 'tx')
+        self.press(curses.KEY_DOWN)
+        self.press('\n')
+        process.spend_result(dict(spend_result=request['id'], transaction={'txid': 'late'}),
+                             self.state, self.screen, self.out)
+        process.spend_result(dict(spend_result=queue.get_nowait()['id'], transaction=None),
+                             self.state, self.screen, self.out)
+        self.assertIn('UTXO', self.state['tx_notice'])
+        self.assertIs(self.state['tx']['outputs'][1]['spent'], False)
+        self.press('\n')
+        process.spend_result(dict(spend_result=queue.get_nowait()['id'], error='Block unavailable'),
+                             self.state, self.screen, self.out)
+        self.assertIn('Block unavailable', self.state['rpc_error'])
+        self.assertEqual(self.state['tx']['out_cursor'], 1)
+        self.assertEqual(self.state['txid_history'], [dict(txid='origin', blockhash='block42')])
+
     def test_escape_restores_wallet_transaction_without_reloading(self):
         self.state['mode'] = 'wallet'
         rows = [dict(txid=txid, time=i, category='receive', amount=1, confirmations=25 - i)

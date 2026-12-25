@@ -1,5 +1,6 @@
 #!/usr/bin/env python
 import curses, binascii, re, textwrap, time
+from bisect import bisect_right
 
 import global_mod as g
 import getstr
@@ -7,34 +8,103 @@ import footer
 import tx_search
 
 
-def request(state, rpc_queue, payload):
+def request(state, rpc_queue, payload, focus_output=None):
     state['pending_txid'] = payload['txid']
+    state['focus_output'] = focus_output
     rpc_queue.put(payload)
+
+
+def follow_output(state):
+    detail = state['tx']
+    if not detail['outputs'] or 'spend' in state:
+        return
+    output = detail['outputs'][detail['out_cursor']]
+    if output.get('spent') == 'unspendable':
+        state['tx_notice'] = 'This output cannot be spent.'
+        return
+    if state.get('spend_queue') is None:
+        state['rpc_error'] = 'Output lookup unavailable.'
+        return
+    serial = state['spend_serial'] = state.get('spend_serial', 0) + 1
+    state['spend'] = dict(id=serial, status='Looking for spending transaction')
+    source = dict(id=serial, txid=detail['txid'], vout=output['n'],
+                  script=output['scriptPubKey'].get('hex'), blockhash=detail.get('blockhash'))
+    if output.get('spender'):
+        source['spender'] = output['spender']
+    state['spend_queue'].put(source)
+
+
+def cancel_spend(state):
+    active = state.pop('spend', None)
+    if active:
+        state['spend_queue'].put({'cancel': active['id']})
 
 
 def cancel_pending(state):
     # The RPC may already be running. Ignore its reply after returning to a list.
+    cancel_spend(state)
     state['pending_txid'] = None
+    state.pop('focus_output', None)
     if 'tx' in state:
         state['tx']['loaded'] = 1
 
 
-def scroll(state, direction, page=False):
+def select_row(state, index):
+    detail = state['tx']
+    capacity = (state['y'] - 4) // 2 - 1
+    if detail['mode'] == 'inputs':
+        detail['cursor'] = index
+        detail['offset'] = index - capacity // 2
+        draw_inputs(state)
+    else:
+        _wrap_outputs(detail)
+        detail['out_cursor'] = index
+        detail['out_offset'] = detail['out_starts'][index] - capacity // 2
+        draw_outputs(state)
+
+
+def scroll(state, direction, page=False, edge=False):
     detail = state.get('tx')
     if not detail:
         return
+    inputs = detail['mode'] == 'inputs'
+    count = len(detail['vin'] if inputs else detail['outputs'])
+    if not count:
+        return
     capacity = (state['y'] - 4) // 2 - 1
     step = direction * (capacity if page else 1)
-    if detail['mode'] == 'inputs':
+    if inputs:
         cursor = detail['cursor']
-        target = max(0, min(cursor + step, len(detail['vin']) - 1))
+        target = max(0, min(cursor + (direction * count if edge else step), count - 1))
         if page:
             detail['offset'] += target - cursor
         detail['cursor'] = target
         draw_inputs(state)
+        return
+
+    _wrap_outputs(detail)
+    starts = detail['out_starts']
+    cursor, offset = detail['out_cursor'], detail['out_offset']
+    if edge:
+        cursor = count - 1 if direction > 0 else 0
+        offset = starts[-1] - capacity if direction > 0 else 0
+    elif page:
+        # Move by a screenful of text from the first (PgDn) or last (PgUp)
+        # visible line of the output. This avoids skipping wrapped lines.
+        if direction > 0:
+            line = min(starts[-1] - 1, max(starts[cursor], offset) + step)
+        else:
+            line = max(0, min(starts[cursor + 1], offset + capacity) - 1 + step)
+        cursor = bisect_right(starts, line) - 1
+        offset += step
+    elif ((direction > 0 and starts[cursor + 1] > offset + capacity)
+          or (direction < 0 and starts[cursor] < offset)):
+        # A long script can fill several screens on its own.
+        offset += direction
     else:
-        detail['out_offset'] += step
-        draw_outputs(state)
+        cursor = max(0, min(cursor + direction, count - 1))
+    detail.update(out_cursor=cursor, out_offset=offset)
+    draw_outputs(state)
 
 
 def _scroll_marks(win, offset, capacity, count):
@@ -42,6 +112,27 @@ def _scroll_marks(win, offset, capacity, count):
         win.addstr(1, 1, '^')
     if offset + capacity < count:
         win.addstr(capacity, 1, 'v')
+
+
+def _pane_header(win, detail, name, cursor, count):
+    active = detail['mode'] == name
+    style = curses.A_BOLD | curses.color_pair(3 if active else 5)
+    label = '{}: [{:,}/{:,}]'.format(name, cursor + 1 if count else 0, count)
+    if name == 'outputs' and count:
+        label += ' vout:{}'.format(detail['outputs'][cursor]['n'])
+    if active:
+        hint = '(Up/Dn PgUp/PgDn Home/End g:row Enter:view)'
+    else:
+        hint = '(Tab: switch to)'
+    if len(label) + len(hint) + 3 > g.x:
+        label = label.split(' vout:')[0]
+    win.addstr(0, 1, label, style)
+    g.addstr_rjust(win, 0, hint, style, 1)
+
+
+def _selection(win, y, offset, capacity, count):
+    marked = (y == 1 and offset) or (y == capacity and offset + capacity < count)
+    win.addstr(y, 2 if marked else 1, '>', curses.A_REVERSE | curses.A_BOLD)
 
 
 def draw_transaction_rows(window, listing, txids, number_format, center=False):
@@ -124,11 +215,11 @@ def draw_window(state, window, rpc_queue):
             output_string += ("" if not len(output_string) else " / ") + "{:,d}".format(int(state['tx']['confirmations'])) + " conf"
         else:
             output_string += ("" if not len(output_string) else " / ") + "unconfirmed"
-        hint = 'V:verbose  G:find'
+        hint = 'V:verbose Shift+G:find'
         if len(state.get('txid_history', [])) > 1:
-            hint += '  J:back'
+            hint += ' J:back'
         if back:
-            hint += '  Esc:' + back
+            hint += ' Esc:' + back
         win_header.addstr(2, 1, output_string[:g.x - len(hint) - 3], curses.A_BOLD)
         g.addstr_rjust(win_header, 2, hint, curses.A_BOLD, 1)
 
@@ -136,7 +227,7 @@ def draw_window(state, window, rpc_queue):
         draw_outputs(state)
 
     else:
-        if rpc_queue.qsize() > 0:
+        if state.get('pending_txid'):
             g.addstr_cjust(win_header, 0, "...waiting for transaction information being processed...", curses.A_BOLD + curses.color_pair(3))
         else:
             win_header.addstr(0, 1, "No transaction loaded.", curses.A_BOLD)
@@ -151,16 +242,10 @@ def draw_inputs(state):
     window_height = (state['y'] - 4) // 2
     window_width = state['x']
     win_inputs = curses.newwin(window_height, window_width, 3, 0)
-    if state['tx']['mode'] == 'inputs':
-        win_inputs.addstr(0, 1, "inputs: [" + str(len(state['tx']['vin'])) + "]", curses.A_BOLD + curses.color_pair(3))
-        g.addstr_rjust(win_inputs, 0, "(Up/Dn PgUp/PgDn: select, Enter:view)", curses.A_BOLD + curses.color_pair(3), 1)
-    else:
-        win_inputs.addstr(0, 1, "inputs: [" + str(len(state['tx']['vin'])) + "]", curses.A_BOLD + curses.color_pair(5))
-        g.addstr_rjust(win_inputs, 0, "(TAB: switch to)", curses.A_BOLD + curses.color_pair(5), 1)
-
     capacity = window_height - 1
     detail = state['tx']
-    cursor = detail['cursor']
+    cursor = detail['cursor'] = max(0, min(detail['cursor'], len(detail['vin']) - 1))
+    _pane_header(win_inputs, detail, 'inputs', cursor, len(detail['vin']))
     offset = min(detail['offset'], cursor, len(detail['vin']) - capacity)
     offset = detail['offset'] = max(0, offset, cursor - capacity + 1)
     _scroll_marks(win_inputs, offset, capacity, len(detail['vin']))
@@ -186,12 +271,13 @@ def draw_inputs(state):
                             buffer_string += " " + state['tx']['vin'][index]['txid'][:(window_width-length-14)] + "[...]:" + "%03d" % state['tx']['vin'][index]['vout']
 
                 y = index + 1 - offset
-                if index == cursor:
-                    marked = (y == 1 and offset) or (y == capacity and index + 1 < len(detail['vin']))
-                    win_inputs.addstr(y, 2 if marked else 1, ">", curses.A_REVERSE + curses.A_BOLD)
+                if index == cursor and detail['mode'] == 'inputs':
+                    _selection(win_inputs, y, offset, capacity, len(detail['vin']))
                 win_inputs.addstr(y, 3, buffer_string[:window_width - 4])
 
             elif 'coinbase' in state['tx']['vin'][index]:
+                if index == cursor and detail['mode'] == 'inputs':
+                    _selection(win_inputs, index + 1 - offset, offset, capacity, len(detail['vin']))
                 coinbase = "[coinbase] " + state['tx']['vin'][index]['coinbase']
                 coinbase_string = " [strings] " + binascii.unhexlify(state['tx']['vin'][index]['coinbase']).decode('ascii', 'ignore')
 
@@ -200,48 +286,69 @@ def draw_inputs(state):
 
                 # The second row can be the bottom line of a small terminal.
                 for y, line in enumerate((coinbase, coinbase_string), index + 1 - offset):
-                    if len(line) > window_width - 2:
-                        line = line[:window_width - 6] + " ..."
-                    win_inputs.addstr(y, 1, line)
+                    if len(line) > window_width - 4:
+                        line = line[:window_width - 8] + " ..."
+                    win_inputs.addstr(y, 3, line)
 
     win_inputs.refresh()
+
+def _wrap_outputs(detail):
+    if detail.get('wrap_width') == g.x:
+        return
+    lines, starts = [], [0]
+    labels = {'confirmed': ' [SPENT]', 'unconfirmed': ' [UNCONFIRMED SPEND]',
+              'unspendable': ' [UNSPENDABLE]', False: ' [UNSPENT]'}
+    for row, output in enumerate(detail['outputs'], 1):
+        text = '{:3d}.{:14.8f}: {}'.format(row, output['value'], output_destination(output['scriptPubKey']))
+        text += labels.get(output.get('spent'), '')
+        lines.extend(textwrap.wrap(text, g.x - 5))
+        starts.append(len(lines))
+    detail.update(vout_string=lines, out_starts=starts, wrap_width=g.x)
+
 
 def draw_outputs(state):
     detail = state['tx']
     window_height = (state['y'] - 4) // 2
     capacity = window_height - 1
     win = curses.newwin(window_height, g.x, 3 + window_height, 0)
-    if 'outputs' in detail and detail.get('wrap_width') != g.x:
-        detail['vout_string'] = [line for output in detail['outputs']
-                                 for line in textwrap.wrap(output, g.x - 5)]
-        detail['wrap_width'] = g.x
+    _wrap_outputs(detail)
     lines = detail['vout_string']
-    count = len(detail.get('outputs', lines))
-    active = detail['mode'] == 'outputs'
-    style = curses.A_BOLD | curses.color_pair(3 if active else 5)
-    win.addstr(0, 1, 'outputs: [{}]'.format(count), style)
-    hint = '(Up/Dn PgUp/PgDn: scroll)' if active else '(TAB: switch to)'
-    g.addstr_rjust(win, 0, hint, style, 1)
-
-    offset = detail['out_offset'] = max(0, min(detail['out_offset'], len(lines) - capacity))
+    starts = detail['out_starts']
+    count = len(detail['outputs'])
+    cursor = detail['out_cursor'] = max(0, min(detail['out_cursor'], count - 1))
+    _pane_header(win, detail, 'outputs', cursor, count)
+    if not count:
+        win.refresh()
+        return
+    # Keep the whole selection visible whenever it fits. If it is taller than
+    # the pane, let the user scroll between its first and last screenful.
+    lo, hi = sorted((starts[cursor], starts[cursor + 1] - capacity))
+    offset = max(lo, min(detail['out_offset'], hi))
+    offset = detail['out_offset'] = max(0, min(offset, len(lines) - capacity))
     _scroll_marks(win, offset, capacity, len(lines))
+    if detail['mode'] == 'outputs':
+        _selection(win, max(0, starts[cursor] - offset) + 1, offset, capacity, len(lines))
     for y, line in enumerate(lines[offset:offset + capacity], 1):
-        if '[UNSPENT]' in line:
-            color = curses.color_pair(1)
-        elif '[SPENT]' in line or '[UNCONFIRMED SPEND]' in line:
-            color = curses.color_pair(3)
-        else:
-            color = 0
+        index = bisect_right(starts, offset + y - 1) - 1
+        spent = detail['outputs'][index].get('spent')
+        color = curses.color_pair(1 if spent is False else 3) if spent is not None else 0
         win.addstr(y, 3, line[:g.x - 4], color)
     win.refresh()
 
 
-def draw_input_window(state, window, rpc_queue):
+def draw_input_window(state, window, rpc_queue, allow_row=False):
     hint = _address_hint(state)
     pattern = r'[0-9a-z]{14,90}'
     if g.coinmode == 'BCH':
         pattern = r'(?:(?:bitcoincash|bchtest|bchreg):)?' + pattern
-    value = getstr.getstr(None, state['y'] - 1, 0, prompt=' Transaction ID' + hint + ' (Esc cancels): ',
+    detail = state.get('tx')
+    count = 0
+    if allow_row and detail and not tx_search.visible(state):
+        count = len(detail['vin'] if detail['mode'] == 'inputs' else detail['outputs'])
+    prompt = ' Transaction ID' + hint
+    if count:
+        prompt = ' Row 1-{:,d}, txid'.format(count) + (' or address' if hint else '')
+    value = getstr.getstr(None, state['y'] - 1, 0, prompt=prompt + ' (Esc cancels): ',
                           clear_on_exit=True).strip()
     if not value:
         footer.draw_window(state, rpc_queue)
@@ -251,6 +358,14 @@ def draw_input_window(state, window, rpc_queue):
             state.pop('tx_origin', None)
         state['show_results'] = False
         request(state, rpc_queue, {'txid': value.lower()})
+    elif count and re.fullmatch('[0-9,]{1,13}', value):
+        row = int(value.replace(',', '') or '0')
+        if 1 <= row <= count and (value.isdecimal() or value == format(row, ',d')):
+            select_row(state, row - 1)
+        else:
+            state['rpc_error'] = 'Invalid row. Enter a number from 1 to {:,d}.'.format(count)
+        footer.draw_window(state, rpc_queue)
+        return
     elif state.get('search_queue') is not None and re.fullmatch(pattern, value, re.IGNORECASE | re.ASCII):
         tx_search.start(state, value)
     else:
