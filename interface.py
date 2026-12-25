@@ -4,6 +4,7 @@ import curses, sys, time
 import global_mod as g
 
 import monitor
+import peers
 import process
 import hotkey
 import splash
@@ -55,6 +56,7 @@ def init_state():
         'testnet': False,
         'blocks': { 'cursor': 0, 'offset': 0 },
         'networkhashps': {},
+        'peer_view': peers.PeerView(),
         'console': { 'cbuffer': [], 'rbuffer': [], 'offset': 0 },
         'x': -1,
         'y': -1,
@@ -77,6 +79,8 @@ def loop(state, window, interface_queue, rpc_queue):
             next_tick = time.monotonic() + 1
             if state['mode'] == "home":
                 monitor.draw_window(state, window, rpc_queue, False)
+            elif state['mode'] == 'peers':
+                peers.tick(state, window, rpc_queue)
             elif tx_search.visible(state) and state['address_search']['running']:
                 tx_search.draw(state)
             if not state.get('online'):

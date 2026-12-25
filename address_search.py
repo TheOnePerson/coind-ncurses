@@ -1,5 +1,5 @@
-"""Read-only Bitcoin Core address scans, isolated from the normal RPC loop."""
-from collections import OrderedDict
+"""Read-only Bitcoin Core and BCHN address scans, isolated from the main RPC loop."""
+from collections import defaultdict, OrderedDict
 from decimal import Decimal
 from http.client import HTTPException
 from queue import Empty
@@ -39,6 +39,8 @@ def transactions(activity):
 
 def scan(node, address, emit, check_cancel, cache):
     """Stream a snapshot from newest to oldest. Only reuse verified chain history."""
+    if g.coinmode == 'BCH':
+        return _scan_bch(node, address, emit, check_cancel, cache)
     if node.getnetworkinfo()['version'] < 290000:
         raise SearchError('Address search requires Bitcoin Core 29.0 or newer.')
     valid = node.validateaddress(address)
@@ -124,9 +126,154 @@ def scan(node, address, emit, check_cancel, cache):
     emit(status=status, finished=True, complete=complete)
 
 
-def loop(events, requests, cfg):
+def _bch_unspent(node, outputs, check_cancel):
+    """Keep individual outpoints for debits, but show one remaining amount per tx."""
+    amounts = {}
+    rows = {}
+    hashes = {}
+    for output in outputs:
+        txid, height = output['txid'], output['height']
+        amount = Decimal(str(output['amount']))
+        amounts[txid, output['vout']] = amount
+        if txid not in rows:
+            # BCHN before 29.2 returned only the height for each match.
+            if height not in hashes:
+                check_cancel()
+                hashes[height] = output.get('blockhash') or node.getblockhash(height)
+            rows[txid] = dict(txid=txid, height=height, blockhash=hashes[height],
+                              net=Decimal(0), unspent=True)
+        rows[txid]['net'] += amount
+
+    times = {}
+    blocks = list(hashes.values())
+    for start in range(0, len(blocks), BLOCKS_PER_BATCH):
+        check_cancel()
+        batch = blocks[start:start + BLOCKS_PER_BATCH]
+        for header in node.batch_([['getblockheader', h] for h in batch]):
+            times[header['hash']] = header['time']
+    for row in rows.values():
+        row['time'] = times[row['blockhash']]
+    return amounts, sorted(rows.values(), key=lambda row: row['height'], reverse=True)
+
+
+def _mempool_batch(node, txids, check_cancel):
+    try:
+        return node.batch_([['getrawtransaction', txid, 1] for txid in txids])
+    except JSONRPCException as error:
+        if error.code != -5:
+            raise
+    # One transaction leaving the mempool invalidates the batch result. Recover
+    # its surviving neighbours without refetching the entire mempool.
+    remaining = []
+    for txid in txids:
+        check_cancel()
+        try:
+            remaining.append(node.getrawtransaction(txid, 1))
+        except JSONRPCException as error:
+            if error.code != -5:
+                raise
+    return remaining
+
+
+def _bch_mempool(node, script, amounts, emit, check_cancel):
+    pool = node.getrawmempool(True)
+    txids = list(pool)
+    emit(status='Checking BCH mempool', scanned=0, total=len(txids))
+    changed = False
+    net = defaultdict(Decimal)
+    credits = {}
+    spent = {}
+    for start in range(0, len(txids), BLOCKS_PER_BATCH):
+        check_cancel()
+        batch = txids[start:start + BLOCKS_PER_BATCH]
+        results = _mempool_batch(node, batch, check_cancel)
+        if len(results) != len(batch):
+            changed = True
+        for tx in results:
+            if tx.get('blockhash') or tx.get('confirmations', 0) > 0:
+                changed = True
+                continue
+            txid = tx['txid']
+            for output in tx['vout']:
+                if output['scriptPubKey']['hex'].lower() == script:
+                    value = Decimal(str(output['value']))
+                    credits[txid, output['n']] = value
+                    net[txid] += value
+            for vin in tx['vin']:
+                key = vin['txid'], vin['vout']
+                if key in amounts:
+                    net[txid] -= amounts[key]
+                elif vin['txid'] in pool:
+                    spent[key] = txid
+        emit(scanned=start + len(batch))
+
+    # A child may have been returned before its parent, even in a different batch.
+    for outpoint, value in credits.items():
+        if outpoint in spent:
+            net[spent[outpoint]] -= value
+    rows = []
+    for txid, amount in net.items():
+        row = dict(txid=txid, net=amount, height=None, blockhash=None)
+        if pool[txid].get('time'):
+            row['time'] = pool[txid]['time']
+        rows.append(row)
+    return sorted(rows, key=lambda row: row.get('time', 0), reverse=True), changed
+
+
+def _scan_bch(node, address, emit, check_cancel, cache):
+    valid = node.validateaddress(address)
+    if not valid.get('isvalid') or not valid.get('scriptPubKey'):
+        raise SearchError('Invalid Bitcoin Cash address for this network. Shift+G to retry.')
+    # CashAddr, legacy and token-aware encodings can describe the same script.
+    script = valid['scriptPubKey'].lower()
+    check_cancel()
+    tip = node.getbestblockhash()
+    key = ('BCH', script)
+    saved = cache.get(key)
+    if saved and saved[0] == tip:
+        _, amounts, rows = saved
+    else:
+        check_cancel()
+        emit(status='Scanning BCH unspent outputs')
+        result = node.scantxoutset('start', ['raw(%s)' % script])
+        check_cancel()
+        if not result.get('success'):
+            raise SearchError('BCH UTXO scan incomplete. R to retry.')
+        tip = result.get('bestblock', tip)
+        amounts, rows = _bch_unspent(node, result['unspents'], check_cancel)
+
+    emit(status='Checking BCH mempool')
+    check_cancel()
+    try:
+        pending, changed = _bch_mempool(node, script, amounts, emit, check_cancel)
+        check_cancel()
+        same_tip = node.getbestblockhash() == tip
+    except (JSONRPCException, OSError, HTTPException, ValueError, KeyError, TypeError) as error:
+        emit(rows=rows)
+        reason = 'RPC error %s' % error.code if isinstance(error, JSONRPCException) else 'unavailable'
+        raise SearchError('BCH unspent outputs only. Mempool %s. R to retry.' % reason) from error
+
+    if same_tip and len(amounts) <= CACHE_ROWS:
+        cache[key] = (tip, amounts, rows)
+        cache.move_to_end(key)
+        if len(cache) > CACHE_SIZE:
+            cache.popitem(last=False)
+    if not same_tip:
+        status = 'Chain changed during search. Partial results. R to refresh.'
+    elif changed:
+        status = 'Mempool changed during search. Partial results. R to refresh.'
+    else:
+        balance = sum(amounts.values(), Decimal(0))
+        delta = sum((row['net'] for row in pending), Decimal(0))
+        unit = g.coin_unit_test if g.testnet else g.coin_unit
+        status = 'UTXOs {:.8f} {}  Mempool {:+.8f} {}  Partial history'.format(balance, unit, delta, unit)
+    # Even a successful UTXO scan never supersedes a wallet's spent history.
+    emit(rows=pending + rows, status=status, finished=True, complete=False)
+
+
+def loop(events, requests, cfg, coinmode='BTC'):
     """Run one scan at a time. A new request supersedes the old one."""
-    g.coinmode = 'BTC'
+    g.coinmode = coinmode
     g.init_coinmode()
     cache = OrderedDict()
     request = requests.get()
@@ -141,7 +288,7 @@ def loop(events, requests, cfg):
                 pending.append(requests.get(timeout=timeout))
             except Empty:
                 return
-            # Finish just the in-flight RPC. A global scanblocks abort could
+            # Finish just the in-flight RPC. A node-wide scan abort could
             # interrupt a different client's scan on the same node.
             raise Cancelled()
 

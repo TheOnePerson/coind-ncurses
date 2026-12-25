@@ -72,6 +72,13 @@ def output_destination(script):
         return script['addresses'][0]
     return script.get('asm', script.get('hex', ''))
 
+
+def _address_hint(state):
+    if state.get('search_queue') is None:
+        return ''
+    return ' or a Bitcoin Cash address' if g.coinmode == 'BCH' else ' or a Bitcoin address'
+
+
 def draw_window(state, window, rpc_queue):
     # TODO: add transaction locktime, add sequence to inputs
     window.clear()
@@ -133,8 +140,7 @@ def draw_window(state, window, rpc_queue):
             g.addstr_cjust(win_header, 0, "...waiting for transaction information being processed...", curses.A_BOLD + curses.color_pair(3))
         else:
             win_header.addstr(0, 1, "No transaction loaded.", curses.A_BOLD)
-            target = 'a transaction ID or Bitcoin address' if state.get('search_queue') is not None else 'a transaction ID'
-            win_header.addstr(1, 1, 'Press G to enter ' + target + '.', curses.A_BOLD)
+            win_header.addstr(1, 1, 'Press G to enter a transaction ID' + _address_hint(state) + '.', curses.A_BOLD)
         if back:
             win_header.addstr(2, 1, 'Esc: return to ' + back, curses.A_BOLD)
 
@@ -231,9 +237,11 @@ def draw_outputs(state):
 
 
 def draw_input_window(state, window, rpc_queue):
-    addresses = state.get('search_queue') is not None
-    target = 'Transaction ID or Bitcoin address' if addresses else 'Transaction ID'
-    value = getstr.getstr(None, state['y'] - 1, 0, prompt=' ' + target + ' (Esc cancels): ',
+    hint = _address_hint(state)
+    pattern = r'[0-9a-z]{14,90}'
+    if g.coinmode == 'BCH':
+        pattern = r'(?:(?:bitcoincash|bchtest|bchreg):)?' + pattern
+    value = getstr.getstr(None, state['y'] - 1, 0, prompt=' Transaction ID' + hint + ' (Esc cancels): ',
                           clear_on_exit=True).strip()
     if not value:
         footer.draw_window(state, rpc_queue)
@@ -243,8 +251,8 @@ def draw_input_window(state, window, rpc_queue):
             state.pop('tx_origin', None)
         state['show_results'] = False
         request(state, rpc_queue, {'txid': value.lower()})
-    elif addresses and re.fullmatch('[0-9a-zA-Z]{14,90}', value):
+    elif state.get('search_queue') is not None and re.fullmatch(pattern, value, re.IGNORECASE | re.ASCII):
         tx_search.start(state, value)
     else:
-        state['rpc_error'] = 'Invalid input. Enter a 64-digit hex txid' + (' or a Bitcoin address.' if addresses else '.')
+        state['rpc_error'] = 'Invalid input. Enter a 64-digit hex txid' + hint + '.'
     draw_window(state, window, rpc_queue)

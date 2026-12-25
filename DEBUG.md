@@ -68,6 +68,18 @@ connectivity, uptime, chain progress, indexes, warnings, peer counts and
 mempool usage where supported. Index percentages compare the indexed height
 with the local block height. The daemon supplies the sync state.
 
+**Network & mempool** counts incoming and outgoing connections for IPv4, IPv6
+and Tor. Additional networks appear when connected. Each update uses the full
+peer list, regardless of the filter in Peers. If `getpeerinfo` is unavailable,
+the totals come from `getnetworkinfo` where supported.
+
+**Tor proxy** shows the endpoint reported by the node. **Active** indicates
+an outgoing Tor connection for the proxy or an incoming Tor connection for
+the **Onion service**. With no such connection, **Configured** indicates a
+proxy setting and **Address listed** means the node reports a local onion
+address. Each local onion address appears on its own line without a port
+so you can copy it. The viewer does not make a separate reachability test.
+
 For a loopback RPC endpoint the local section shows the data volume and
 available host metrics. Linux can also provide CPU usage, RAM, swap, thermal
 zone 0 and the daemon's resident memory. CPU usage requires two samples.

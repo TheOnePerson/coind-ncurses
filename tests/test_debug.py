@@ -309,25 +309,38 @@ class DiagnosticsTests(unittest.TestCase):
             self.assertEqual(log.path, root / 'debug.log')
             self.assertEqual(log.rows[0][2], 'Node started')
 
-    @patch('curses.color_pair', return_value=0)
-    def test_status_footer_changes_with_height_and_wrapping(self, colors):
+    @patch('curses.color_pair', new=lambda color: color << 8)
+    def test_status_hints_and_scroll_markers_follow_height_and_wrapping(self):
         state = {}
         win = Mock()
-        def footer_text(height, width=80):
+
+        def check_status(height, width=80, above=False, below=False):
+            win.reset_mock()
             win.getmaxyx.return_value = (height - 1, width)
             with patch.multiple(g, x=width, y=height):
                 debug_view._draw_status(win, state)
-            return win.addstr.call_args.args[2]
+            style = curses.A_BOLD | curses.color_pair(5)
+            expected = [(1, 1, 'Refresh: 5s', style)]
+            if above or below:
+                hint = '(Up/Down  PgUp/PgDn  Home/End)'
+                expected.append((1, width - 1 - len(hint), hint, style))
+            self.assertEqual([call.args for call in win.addstr.call_args_list if call.args[0] == 1],
+                             expected)
+            win.addstr.assert_any_call(2, 1, 'line', 0)
+            markers = [call.args[:3] for call in win.addstr.call_args_list if call.args[1] == 0]
+            self.assertEqual(markers, ([(2, 0, '^')] if above else []) +
+                             ([(height - 2, 0, 'v')] if below else []))
 
         rows = [('line', 0)] * 20 + [('X' * 78, 0)]
         with patch('diagnostics.status_rows', return_value=rows):
-            full = 'Lines 1-21 of 21    Refresh: 5s'
-            self.assertEqual(footer_text(33), full)
-            self.assertEqual(footer_text(24), full)
-            self.assertEqual(footer_text(23), 'Up/Down  PgUp/PgDn  Home/End    Lines 1-20 of 21    Refresh: 5s')
+            check_status(33)
+            check_status(24)
+            win.addstr.assert_any_call(22, 1, 'X' * 78, 0)
+            check_status(23, below=True)
             state['debug_top'] = 1
-            self.assertIn('Home/End    Lines 2-22 of 22', footer_text(24, 79))
-            self.assertEqual(footer_text(24), full)
+            check_status(11, above=True, below=True)
+            check_status(24, width=79, above=True)
+            check_status(24)
             self.assertEqual(state['debug_top'], 0)
 
     def test_paths_remote_rpc_and_disabled_logging(self):
@@ -508,6 +521,119 @@ class StorageTests(unittest.TestCase):
         with patch('diagnostics.shutil.disk_usage') as usage:
             self.assertIn('Remote', self.rows(remote)[0])
             usage.assert_not_called()
+
+
+class NetworkStatusTests(unittest.TestCase):
+    def setUp(self):
+        self.node = Mock()
+        self.onion = dict(name='onion', proxy='127.0.0.1:9050', limited=False, reachable=True)
+        self.local = 'a' * 56 + '.onion'
+        self.net = dict(connections=4, connections_in=1, connections_out=3,
+                        networks=[dict(name='ipv4', proxy='other'), self.onion],
+                        networkactive=True, localaddresses=[dict(address=self.local, port=8333)])
+        self.node.getnetworkinfo.return_value = self.net
+        self.node.getpeerinfo.return_value = []
+        self.node.getblockchaininfo.return_value = {}
+        self.node.getindexinfo.return_value = {}
+        self.node.getmempoolinfo.return_value = dict(size=42)
+        self.node.uptime.return_value = 10
+
+    def rows(self, online=True):
+        data = rpc.diagnostics(self.node)
+        rows = list(diagnostics.status_rows(dict(online=online, diagnostics=data)))
+        return {text[:14].strip(): (text[14:].strip(), color)
+                for text, color in rows if len(text) > 14}
+
+    def test_connections_counted_from_one_sample_without_copying_peer_addresses(self):
+        self.node.getpeerinfo.return_value = [
+            dict(network='ipv4', inbound=True), dict(addr='192.0.2.1:8333', inbound=False),
+            dict(addr='[2001:db8::1]:8333', inbound=False),
+            dict(network='onion', addr='127.0.0.1:51234', inbound=True),
+            dict(addr='example.onion:8333', inbound=False), dict(network='i2p', inbound=True)]
+        rows = self.rows()
+        self.node.getpeerinfo.assert_called_once_with()
+        self.assertEqual(rows['Peers'][0], '6 total   3 in / 3 out   Network active yes')
+        self.assertEqual(rows['IPv4'][0], '2 peers   1 in / 1 out')
+        self.assertEqual(rows['IPv6'][0], '1 peer    0 in / 1 out')
+        self.assertEqual(rows['Tor'][0], '2 peers   1 in / 1 out')
+        self.assertEqual(rows['I2P'][0], '1 peer    1 in / 0 out')
+        self.assertEqual(rows['Tor proxy'], ('127.0.0.1:9050   Active', 1))
+        self.assertEqual(rows['Onion service'], ('Active', 1))
+        self.assertEqual(rows['Onion address'], (self.local, 0))
+        self.assertNotIn('example.onion', repr(rpc.diagnostics(self.node)))
+        self.assertIn('42 tx', rows['Mempool'][0])
+        cached = self.rows(online=False)
+        self.assertEqual(cached['Tor proxy'], ('127.0.0.1:9050   Active (cached)', 0))
+        self.assertEqual(cached['Onion service'], ('Active (cached)', 0))
+
+    @patch('curses.color_pair', return_value=0)
+    def test_onion_addresses_fit_one_line_each_at_minimum_width(self, colors):
+        second = 'b' * 56 + '.onion'
+        self.net['localaddresses'].extend([
+            dict(address='192.0.2.1'), dict(address='2001:db8::1'),
+            dict(address=self.local, port=18333), dict(address=second + ':8333')])
+        state = dict(online=True, diagnostics=rpc.diagnostics(self.node))
+        win = Mock()
+        win.getmaxyx.return_value = (33, 79)
+        with patch.multiple(g, x=79, y=34):
+            debug_view._draw_status(win, state)
+        lines = [call.args[2] for call in win.addstr.call_args_list if call.args[0] >= 2]
+        start = lines.index('Onion service Address listed') + 1
+        self.assertEqual(lines[start:start+2], ['Onion address ' + self.local, 'Onion address ' + second])
+        self.assertTrue(lines[start+2].startswith('Mempool'))
+
+    def test_status_uses_fresh_unfiltered_counts_without_changing_peer_selection(self):
+        state = dict(interface.init_state(), online=True, mode='debug', diagnostics_pending=True)
+        view = state['peer_view']
+        view.filter = 'Tor'
+        view.receive([dict(id=7, network='onion', inbound=True)])
+        self.node.getpeerinfo.return_value = [dict(network='ipv6', inbound=False)]
+        events = Queue()
+        rpc.handle_request(self.node, events, 'diagnostics', 320100, 0)
+        process.queue(state, None, events)
+        self.assertFalse(state['diagnostics_pending'])
+        self.assertEqual(view.filter, 'Tor')
+        self.assertEqual(view.rows[view.cursor]['id'], 7)
+        rows = [text for text, _ in diagnostics.status_rows(state)]
+        self.assertIn('IPv6          1 peer    0 in / 1 out', rows)
+        self.assertIn('Tor           0 peers   0 in / 0 out', rows)
+
+    def test_idle_service_and_proxy_are_independent(self):
+        rows = self.rows()
+        for network in ('IPv4', 'IPv6', 'Tor'):
+            self.assertEqual(rows[network][0], '0 peers   0 in / 0 out')
+        self.assertEqual(rows['Tor proxy'], ('127.0.0.1:9050   Configured', 0))
+        self.assertEqual(rows['Onion service'], ('Address listed', 0))
+        self.node.getpeerinfo.return_value = [dict(network='onion', inbound=True)]
+        self.onion.update(limited=True, reachable=False)
+        rows = self.rows()
+        self.assertIn('Restricted', rows['Tor proxy'][0])
+        self.assertEqual(rows['Onion service'], ('Active', 1))
+        self.net.update(localaddresses=[dict(address='192.0.2.12')])
+        self.onion.update(limited=False, reachable=True)
+        self.node.getpeerinfo.return_value = [dict(network='onion', inbound=False)]
+        rows = self.rows()
+        self.assertIn('Active', rows['Tor proxy'][0])
+        self.assertEqual(rows['Onion service'][0], 'No local onion address')
+        self.assertNotIn('Onion address', rows)
+        self.net.update(networkactive=False)
+        rows = self.rows()
+        self.assertIn('P2P disabled', rows['Tor proxy'][0])
+        self.assertEqual(rows['Onion service'][0], 'P2P disabled')
+
+    def test_missing_peer_rpc_keeps_totals_and_other_diagnostics(self):
+        self.node.getpeerinfo.side_effect = JSONRPCException(dict(code=403, message='restricted'))
+        self.net.pop('localaddresses')
+        self.onion.update(name='tor', proxy='')
+        rows = self.rows()
+        self.assertIn('4 total   1 in / 3 out', rows['Peers'][0])
+        self.assertIn('unavailable', rows['Peer networks'][0])
+        self.assertNotIn('Tor', rows)
+        self.assertEqual(rows['Tor proxy'][0], 'Not configured')
+        self.assertEqual(rows['Onion service'][0], 'n/a')
+        self.assertIn('42 tx', rows['Mempool'][0])
+        self.net.pop('networks')
+        self.assertEqual(self.rows()['Tor proxy'][0], 'n/a')
 
 
 class ConnectionTests(unittest.TestCase):

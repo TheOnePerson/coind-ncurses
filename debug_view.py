@@ -9,6 +9,8 @@ import global_mod as g
 from console import _wrap_line
 from logview import LogView
 
+_STATUS_REFRESH_SECONDS = 5
+
 
 def _log(state):
     settings = state.get('debug_options', {})
@@ -49,7 +51,7 @@ def _status(state, rpc_queue):
         state.get('debug_options', {}), state.setdefault('host_samples', {}),
         logpath=source[0], chain=source[1])
     if refresh:
-        state['next_diagnostics'] = now + 5
+        state['next_diagnostics'] = now + _STATUS_REFRESH_SECONDS
     if refresh and state.get('online') and not state.get('diagnostics_pending'):
         rpc_queue.put('diagnostics')
         state['diagnostics_pending'] = True
@@ -88,6 +90,17 @@ def _draw_header(win, log=None):
     g.addstr_rjust(win, 0, hints, curses.A_BOLD, 1)
 
 
+def _draw_hint(win, y, text):
+    g.addstr_rjust(win, y, text, curses.A_BOLD | curses.color_pair(5), 1)
+
+
+def _scroll_markers(win, first_row, above, below):
+    if above:
+        win.addstr(first_row, 0, '^', curses.color_pair(5))
+    if below:
+        win.addstr(g.y - 2, 0, 'v', curses.color_pair(5))
+
+
 def _draw_status(win, state):
     height = g.y - 3
     rows = [(part, color) for text, color in diagnostics.status_rows(state)
@@ -95,11 +108,13 @@ def _draw_status(win, state):
     top = max(0, min(state.get('debug_top', 0), len(rows) - height))
     state['debug_top'] = top
     _draw_header(win)
-    for y, (text, color) in enumerate(rows[top:top+height], 1):
+    _line(win, 1, 'Refresh: %ds' % _STATUS_REFRESH_SECONDS, 5, bold=True)
+    if len(rows) > height:
+        _draw_hint(win, 1, '(Up/Down  PgUp/PgDn  Home/End)')
+    end = min(len(rows), top + height)
+    for y, (text, color) in enumerate(rows[top:end], 2):
         _line(win, y, text, color, color == 2)
-    hints = 'Up/Down  PgUp/PgDn  Home/End    ' if len(rows) > height else ''
-    lines = 'Lines %d-%d of %d' % (top + 1, min(len(rows), top + height), len(rows))
-    _line(win, g.y - 2, hints + lines + '    Refresh: 5s', 5)
+    _scroll_markers(win, 2, top > 0, end < len(rows))
 
 
 def _log_hints(width, scanning=False):
@@ -128,7 +143,7 @@ def _draw_log(win, state, log, hints):
     filters = 'Filter: %s    Search: %s' % (log.filter or 'all', log.query or '-')
     _line(win, 2, log.notice or filters, 5 if log.notice else 0)
     for y, hint in enumerate(hints, 3):
-        g.addstr_rjust(win, y, hint, curses.A_BOLD | curses.color_pair(5), 1)
+        _draw_hint(win, y, hint)
 
     first_row = 3 + len(hints)
     height = g.y - 1 - first_row
@@ -150,10 +165,7 @@ def _draw_log(win, state, log, hints):
     else:
         for y, (_, _, row, color) in enumerate(log.rows[log.top:log.top+height], first_row):
             _line(win, y, row, color)
-        if log.top or log.older:
-            win.addstr(first_row, 0, '^', curses.color_pair(5))
-        if log.top + height < len(log.rows) or log.newer:
-            win.addstr(g.y - 2, 0, 'v', curses.color_pair(5))
+        _scroll_markers(win, first_row, log.top or log.older, log.top + height < len(log.rows) or log.newer)
 
 
 def draw_window(state, window, rpc_queue, update=True):

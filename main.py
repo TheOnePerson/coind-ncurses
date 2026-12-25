@@ -81,12 +81,12 @@ if __name__ == '__main__':
 
     #debug(rpc_queue)
 
-    # Long filter scans must never hold up wallet, monitor or console requests.
+    # Long address scans must never hold up wallet, monitor or console requests.
     search_queue = None
-    if g.coinmode == 'BTC':
+    if g.coinmode in ('BTC', 'BCH'):
         search_queue = multiprocessing.Queue()
         search_process = multiprocessing.Process(target=address_search.loop,
-                                                  args=(interface_queue, search_queue, cfg))
+                                                  args=(interface_queue, search_queue, cfg, g.coinmode))
         search_process.daemon = True
         search_process.start()
     try:

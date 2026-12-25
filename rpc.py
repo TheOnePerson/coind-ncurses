@@ -16,6 +16,7 @@ except ImportError:  # Python 2
 from anycoinrpc.authproxy import AuthServiceProxy, JSONRPCException
 from console_commands import command_names, prepare_request, rpc_arguments
 import global_mod as g
+import peer_info
 import wallet_history
 
 
@@ -117,7 +118,8 @@ def estimate_fees(rpc, core_version):
 
 def raw_transaction(rpc, txid, core_version, blockhash=None, verbose=False):
     verbosity = 2 if verbose and core_version >= 250000 else 1
-    if blockhash and core_version >= 160000:
+    # BCHN supports a block hint even though core_version is 0 for forks.
+    if blockhash and (core_version >= 160000 or g.coinmode == 'BCH'):
         return rpc.getrawtransaction(txid, verbosity, blockhash)
     return rpc.getrawtransaction(txid, verbosity)
 
@@ -257,11 +259,15 @@ def _wallet_io(decoded):
 def diagnostics(rpc):
     """Optional calls vary by coin, Core version and RPC permissions."""
     data = {}
-    for method in ('getnetworkinfo', 'getblockchaininfo', 'getindexinfo', 'uptime',
+    for method in ('getnetworkinfo', 'getpeerinfo', 'getblockchaininfo', 'getindexinfo', 'uptime',
                    'getmempoolinfo', 'getrpcinfo'):
         try:
             result = getattr(rpc, method)()
-            if method == 'getrpcinfo':
+            if method == 'getpeerinfo':
+                # Only send counts to Debug, independently of the Peers screen and its filters.
+                if isinstance(result, list):
+                    data['peer_counts'] = peer_info.network_counts(result)
+            elif method == 'getrpcinfo':
                 # Only keep the log location as a hint for local storage discovery.
                 if isinstance(result, dict) and isinstance(result.get('logpath'), str):
                     data['logpath'] = result['logpath']
@@ -444,14 +450,18 @@ def _session(rpc, interface_queue, rpc_queue, cfg, session):
         del message
         try:
             # Rescans and large wallet queries can take much longer than a poll.
-            if request != 'diagnostics':
+            if request not in ('diagnostics', 'getpeerinfo'):
                 rpc._set_timeout(500)
             try:
                 handle_request(rpc, interface_queue, request, core_version, height, wallet_cache)
             except JSONRPCException as error:
                 if error.code in (-28, -342, -343):
                     raise
-                interface_queue.put({'rpc_error': str(error)})
+                if request == 'getpeerinfo':
+                    # The automatic poll may finish after the user has left Peers.
+                    interface_queue.put({'getpeerinfo': None, 'error': str(error)})
+                else:
+                    interface_queue.put({'rpc_error': str(error)})
         except (JSONRPCException, OSError, HTTPException, ValueError):
             if isinstance(request, dict) and any(k in request for k in (
                     'consolecommand', 'sendtoaddress', 'getnewaddress', 'backupwallet',

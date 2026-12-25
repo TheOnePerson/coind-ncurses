@@ -1,4 +1,5 @@
 """Read-only node and local host statistics for the Debug status tab."""
+from collections import Counter
 import ipaddress
 import os
 from pathlib import Path
@@ -280,6 +281,92 @@ def index_rows(indexes, blocks):
         yield label + '  ' + detail, 1 if index.get('synced') else 5
 
 
+def _peer_rows(net, groups, fallback):
+    active = _flag(net.get('networkactive'))
+    if groups is None:
+        # A restricted RPC account may still be allowed to read the totals.
+        yield 'Peers         %s total   %s in / %s out   Network active %s' % (
+            net.get('connections', fallback), net.get('connections_in', '?'),
+            net.get('connections_out', '?'), active), 0
+        yield 'Peer networks n/a  (getpeerinfo unavailable)', 0
+        return
+
+    # Connections can change between the two RPCs. Sum the same snapshot used
+    # for the individual networks so the rows always add up to the total.
+    totals = sum(groups.values(), Counter())
+    width = len(str(sum(totals.values())))
+    for label, counts in [('Peers', totals), *groups.items()]:
+        total = sum(counts.values())
+        incoming, outgoing = counts['Inbound'], counts['Outbound']
+        if incoming + outgoing != total:  # Older daemons may omit the direction.
+            incoming = outgoing = '?'
+        unit = 'total' if label == 'Peers' else ('peer' if total == 1 else 'peers')
+        row = '%-14s%*d %-5s   %*s in / %*s out' % (
+            label, width, total, unit, width, incoming, width, outgoing)
+        if label == 'Peers':
+            row += '   Network active ' + active
+        yield row, 0
+
+
+def _tor_rows(net, tor, online):
+    onion = next((entry for entry in net.get('networks') or []
+                  if entry.get('name') in ('onion', 'tor')), {})
+    proxy = onion.get('proxy')
+    local = net.get('localaddresses')
+    addresses = []
+    for entry in local or []:
+        address = entry.get('address') if isinstance(entry, dict) else None
+        if isinstance(address, str):
+            host = address.strip().lower().partition(':')[0]
+            if host.endswith('.onion') and host not in addresses:
+                addresses.append(host)
+    disabled = net.get('networkactive') is False
+
+    # A configured proxy and a local address alone are not reachability tests.
+    if disabled:
+        outbound = 'P2P disabled'
+    elif tor.get('Outbound'):
+        outbound = 'Active'
+    elif not proxy:
+        outbound = 'Not configured' if proxy == '' else 'n/a'
+    elif onion.get('limited') or onion.get('reachable') is False:
+        outbound = 'Restricted'
+    else:
+        outbound = 'Configured'
+
+    if disabled:
+        inbound = 'P2P disabled'
+    elif tor.get('Inbound'):
+        inbound = 'Active'
+    elif local is None:
+        inbound = 'n/a'
+    elif addresses:
+        inbound = 'Address listed'
+    else:
+        inbound = 'No local onion address'
+
+    endpoint = proxy + '   ' if proxy else ''
+    for label, status in (('Tor proxy     ' + endpoint, outbound), ('Onion service ', inbound)):
+        if status == 'Active' and not online:
+            status += ' (cached)'
+        yield label + status, 1 if status == 'Active' else 0
+    for address in addresses:
+        yield 'Onion address ' + address, 0
+
+
+def _client(net, state):
+    # The executable name (used for /proc and PID files) is shared by several
+    # clients. Use the node's own user agent, omitting comments such as EB32.0.
+    agent = net.get('subversion') or state.get('subversion') or ''
+    match = re.match(r'^/?([^:/()]+):v?([0-9][\w.+-]*)', agent)
+    if not match:
+        return '%s v%s' % (g.rpc_deamon, state.get('version', '?'))
+    name, version = match.groups()
+    if name == 'Satoshi':
+        name = 'Bitcoin Knots' if '/Knots:' in agent else 'Bitcoin Core'
+    return '%s v%s' % (name, version)
+
+
 def status_rows(state):
     data = state.get('diagnostics', {})
     net = data.get('getnetworkinfo') or {}
@@ -289,8 +376,8 @@ def status_rows(state):
     online = state.get('online')
     when = state.get('diagnostics_time')
     stamp = time.strftime('%H:%M:%S', time.localtime(when)) if when else 'no sample yet'
-    yield 'RPC %-7s   %s v%s   %s   Uptime %s' % (
-        'online' if online else 'offline', g.rpc_deamon, state.get('version', '?'),
+    yield 'RPC %-7s   %s   %s   Uptime %s' % (
+        'online' if online else 'offline', _client(net, state),
         chain.get('chain', '?'), duration(data.get('uptime'))), 1 if online else 3
     yield 'Last snapshot %s%s' % (stamp, '  (cached)' if not online and when else ''), 0
     if not online:
@@ -317,9 +404,9 @@ def status_rows(state):
     yield 'Indexes', 2
     yield from index_rows(data.get('getindexinfo'), blocks)
     yield 'Network & mempool', 2
-    yield 'Peers         %s total   %s in / %s out   Network active %s' % (
-        net.get('connections', state.get('peers', '?')), net.get('connections_in', '?'),
-        net.get('connections_out', '?'), _flag(net.get('networkactive'))), 0
+    groups = data.get('peer_counts')
+    yield from _peer_rows(net, groups, state.get('peers', '?'))
+    yield from _tor_rows(net, (groups or {}).get('Tor', {}), online)
     if pool:
         yield 'Mempool       %s tx   Memory %s / %s' % (
             pool.get('size', '?'), size(pool.get('usage')), size(pool.get('maxmempool'))), 0

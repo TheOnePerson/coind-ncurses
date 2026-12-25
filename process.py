@@ -69,6 +69,7 @@ def resize(s, state, window, rpc_queue):
 
 def getnetworkinfo(s, state, window, rpc_queue):
     version = s['getnetworkinfo']['version']
+    state['subversion'] = s['getnetworkinfo'].get('subversion')
     if g.coinmode == 'BTC' and version >= 220000:
         state['version'] = '%d.%d.%d' % (version // 10000, version // 100 % 100, version % 100)
     else:
@@ -185,8 +186,7 @@ def getmininginfo(s, state, window):
 
 
 def getpeerinfo(s, state, window, rpc_queue):
-    state['peerinfo'] = s['getpeerinfo']
-    state['peerinfo_offset'] = 0
+    state['peer_view'].receive(s['getpeerinfo'], s.get('error'))
     if state['mode'] == "peers":
         peers.draw_window(state, window, rpc_queue)
 
@@ -518,9 +518,10 @@ def connection(event, state, window, rpc_queue):
                 rpc_queue.put('getwalletinfo')
                 rpc_queue.put('listreceivedbyaddress' if state.get('wallet', {}).get('mode') == 'addresses'
                               else 'listsinceblock')
-            elif mode in ('peers', 'mempool', 'forks'):
-                rpc_queue.put({'peers': 'getpeerinfo', 'mempool': 'getrawmempool',
-                               'forks': 'getchaintips'}[mode])
+            elif mode == 'peers':
+                peers.refresh(state, rpc_queue)
+            elif mode in ('mempool', 'forks'):
+                rpc_queue.put({'mempool': 'getrawmempool', 'forks': 'getchaintips'}[mode])
     else:
         state.update(connection_error=event['error'], retry_at=event['retry_at'])
         state.pop('rpc_error', None)
@@ -531,6 +532,7 @@ def connection(event, state, window, rpc_queue):
         state.get('address_search', {}).pop('opening', None)
         state['blocks']['loaded'] = 1
         state['diagnostics_pending'] = False
+        state['peer_view'].pending = False
     if changed:
         state['next_diagnostics'] = 0
         if window is not None:

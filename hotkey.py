@@ -35,6 +35,7 @@ def change_mode(state, window, mode, rpc_queue=None):
     elif mode == 'tx':
         tx.draw_window(state, window, rpc_queue)
     elif mode == 'peers':
+        peers.refresh(state, rpc_queue)
         peers.draw_window(state, window, rpc_queue)
     elif mode == 'wallet':
         wallet.draw_window(state, window, rpc_queue)
@@ -105,7 +106,6 @@ def key_l(state, window, rpc_queue):
         go_to_latest_block(state, window, rpc_queue)
 
 def key_p(state, window, rpc_queue):
-    rpc_queue.put('getpeerinfo')
     change_mode(state, window, 'peers', rpc_queue)
 
 def key_m(state, window, rpc_queue):
@@ -261,13 +261,6 @@ def scroll_down(state, window, rpc_queue):
     elif state['mode'] == 'tx':
         tx.scroll(state, 1)
 
-    elif state['mode'] == "peers":
-        if 'peerinfo' in state and 'peerinfo_offset' in state:
-            window_height = state['y'] - 4
-            if state['peerinfo_offset'] < (len(state['peerinfo']) - window_height):
-                state['peerinfo_offset'] += 1
-                peers.draw_peers(state)
-
     elif state['mode'] == "forks":
         if 'chaintips' in state and 'chaintips_offset' in state:
             window_height = state['y'] - 5
@@ -288,12 +281,6 @@ def scroll_up(state, window, rpc_queue):
         _move_transaction(state, -1)
     elif state['mode'] == 'tx':
         tx.scroll(state, -1)
-
-    elif state['mode'] == "peers":
-        if 'peerinfo' in state and 'peerinfo_offset' in state:
-            if state['peerinfo_offset'] > 0:
-                state['peerinfo_offset'] -= 1
-                peers.draw_peers(state)
 
     elif state['mode'] == "forks":
         if 'chaintips' in state and 'chaintips_offset' in state:
@@ -550,6 +537,8 @@ def check(state, window, rpc_queue):
             return False
 
     if state['mode'] == 'splash':
+        return False
+    if state['mode'] == 'peers' and peers.handle_key(key, state, window, rpc_queue):
         return False
     if state.get('online') is False:
         # Keep cached lists scrollable, without launching RPC dialogs or searches.

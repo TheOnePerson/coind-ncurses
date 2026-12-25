@@ -1,4 +1,4 @@
-"""Session state and ncurses rendering for Bitcoin address results."""
+"""Session state and ncurses rendering for address results."""
 import curses
 import time
 
@@ -13,9 +13,10 @@ def start(state, address, refresh=False, wallet_entry=None):
     previous = state.get('address_search', {})
     if refresh:
         wallet_entry = previous.get('wallet_entry')
-    search = dict(id=previous.get('id', 0) + 1, address=address, rows=[], positions={},
+    bch = g.coinmode == 'BCH'
+    search = dict(id=previous.get('id', 0) + 1, address=address, rows=[], positions={}, bch=bch,
                   cursor=0, offset=0, running=True, started=time.monotonic(),
-                  status='Checking address and block filter index')
+                  status='Checking Bitcoin Cash address' if bch else 'Checking address and block filter index')
     if wallet_entry is not None:
         # Show known credits and spends immediately, including while the node indexes.
         search['wallet_entry'] = wallet_entry
@@ -52,6 +53,10 @@ def _merge_rows(search, event):
             positions[txid] = len(rows)
             rows.append(row)
         elif pending and txid in pending:
+            if row.get('unspent'):
+                # The remaining outputs may be only part of the wallet payment.
+                known = rows[positions[txid]]
+                row = dict(known, height=row['height'], blockhash=row['blockhash'])
             rows[positions[txid]] = row
             pending.remove(txid)
 
@@ -130,7 +135,8 @@ def draw(state, center=False):
     color = curses.color_pair(3 if search.get('error') else 5)
     win.addstr(1, 1, _status(search).replace('\n', ' ')[:width], color)
     unit = g.coin_unit_test if state.get('testnet') else g.coin_unit
-    header = '{:>7}  {:10}  {:>8}  {:>18}  '.format('#', 'Date', 'Block', 'Net ' + unit)
+    amount_label = 'UTXO / net ' if search.get('bch') else 'Net '
+    header = '{:>7}  {:10}  {:>8}  {:>18}  '.format('#', 'Date', 'Block', amount_label + unit)
     win.addstr(2, 1, header + 'Transaction ID', curses.A_BOLD)
 
     cursor = search['cursor']
@@ -157,7 +163,9 @@ def draw(state, center=False):
             style |= curses.A_REVERSE | curses.A_BOLD
         win.addstr(index - offset + 3, 1, text[:width], style)
     if not rows and not search['running'] and not search.get('error'):
-        win.addstr(3, 1, 'No transactions found in the scanned range.')
+        empty = ('No matching unspent outputs or mempool transactions.' if search.get('bch')
+                 else 'No transactions found in the scanned range.')
+        win.addstr(3, 1, empty)
     escape = 'wallet' if 'wallet_entry' in search else ('stop' if search['running'] else 'back')
     refresh = 'R:refresh  ' if state.get('search_queue') is not None else ''
     if search.get('opening'):
