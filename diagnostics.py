@@ -1,6 +1,7 @@
-"""Read-only node and local host statistics for the Debug status tab."""
+"""Read-only node warnings and local host statistics for Home and Debug."""
 from collections import Counter
 import ipaddress
+import math
 import os
 from pathlib import Path
 import re
@@ -9,6 +10,9 @@ import sys
 import time
 
 import global_mod as g
+from config import DEFAULT_ALERTS
+
+_DAY = 86400
 
 
 def log_path(paths):
@@ -24,14 +28,17 @@ def _network_dir(chain):
             'signet': 'signet', 'regtest': 'regtest'}.get(chain, '')
 
 
-def options(cfg, logfile=None, journal=None, config=None, blocksdir=None):
-    """Keep passwords and other unrelated configuration out of the viewer."""
+def local_rpc(cfg):
     host = cfg.get('rpcip', cfg.get('rpcconnect', '127.0.0.1')).strip('[]')
     try:
-        local = ipaddress.ip_address(host).is_loopback
+        return ipaddress.ip_address(host).is_loopback
     except ValueError:
-        local = host.lower() == 'localhost'
+        return host.lower() == 'localhost'
 
+
+def options(cfg, logfile=None, journal=None, config=None, blocksdir=None):
+    """Keep passwords and other unrelated configuration out of the viewer."""
+    local = local_rpc(cfg)
     name = g.coin_smallname or 'bitcoin'
     if os.name == 'nt':
         root = Path(os.environ.get('APPDATA', str(Path.home()))) / name.capitalize()
@@ -175,7 +182,7 @@ def _storage(settings, proc, logpath, chain):
     return data, blocks, daemon, status
 
 
-def _volume_rows(data, blocks):
+def _volume_rows(data, blocks, samples=None):
     shared = False
     try:
         shared = blocks is not None and data.stat().st_dev == blocks.stat().st_dev
@@ -196,6 +203,8 @@ def _volume_rows(data, blocks):
         usage = shutil.disk_usage(blocks)
         # Available space may exclude filesystem blocks reserved for root.
         usable = usage.used + usage.free
+        if samples is not None and usable > 0:
+            samples['blocks_free'] = usage.free, 100 * usage.free / usable
         percent = ' (%.1f%%)' % (100 * usage.used / usable) if usable else ''
         yield '%-14s%s used%s   %s free   %s total' % (
             label, size(usage.used), percent, size(usage.free), size(usage.total))
@@ -205,10 +214,11 @@ def _volume_rows(data, blocks):
 
 def host_rows(settings, previous, proc=Path('/proc'),
               sensor=Path('/sys/class/thermal/thermal_zone0/temp'), logpath=None, chain=None):
+    previous.pop('blocks_free', None)
     if not settings.get('local'):
         return ['Remote RPC. Host metrics unavailable.']
     data, blocks, daemon, status = _storage(settings, proc, logpath, chain)
-    rows = list(_volume_rows(data, blocks))
+    rows = list(_volume_rows(data, blocks, previous))
     try:
         cpu = [int(n) for n in (proc / 'stat').read_text().splitlines()[0].split()[1:9]]
         total, idle = sum(cpu), cpu[3] + cpu[4]
@@ -243,6 +253,23 @@ def host_rows(settings, previous, proc=Path('/proc'),
     except (OSError, ValueError, KeyError, IndexError):
         pass
     return rows
+
+
+def refresh_host(state, force=False):
+    """Share the same filesystem sample between Home and Debug / Status."""
+    now = time.monotonic()
+    data = state.get('diagnostics', {})
+    status = state.get('chain_status', {})
+    chain = status.get('getblockchaininfo') or data.get('getblockchaininfo') or {}
+    source = (data.get('logpath') or status.get('logpath'), chain.get('chain'))
+    if not force and source == state.get('host_source') and now < state.get('next_host', 0):
+        return False
+    state['host_source'] = source
+    state['host_rows'] = host_rows(
+        state.get('debug_options', {}), state.setdefault('host_samples', {}),
+        logpath=source[0], chain=source[1])
+    state['next_host'] = now + 30
+    return True
 
 
 def _flag(value):
@@ -368,6 +395,129 @@ def client_name(state):
     return '%s v%s' % (name, version)
 
 
+def _software_expiry(chain, detailed, limits):
+    upgrade = chain.get('upgrade_status')
+    if not isinstance(upgrade, dict):
+        return
+    value = upgrade.get('software_expiration_time')
+    if value is None or isinstance(value, bool):
+        return
+    try:
+        expiry = int(value)
+        if expiry <= 0:
+            return
+        stamp = time.strftime('%Y-%m-%d %H:%M local', time.localtime(expiry))
+    except (TypeError, ValueError, OverflowError, OSError):
+        return
+
+    left = expiry - time.time()
+    if left > limits.expiry_warning_days * _DAY:
+        if detailed:
+            yield 'Software expiry  ' + stamp, 0
+    elif left <= 0:
+        yield 'Node software EXPIRED %s. Update now!' % stamp, 3
+    else:
+        if left >= _DAY:
+            seconds, unit = _DAY, 'day'
+        elif left >= 3600:
+            seconds, unit = 3600, 'hour'
+        else:
+            seconds, unit = 60, 'minute'
+        count = math.ceil(left / seconds)
+        remaining = '%d %s%s' % (count, unit, '' if count == 1 else 's')
+        color = 3 if left <= limits.expiry_critical_days * _DAY else 5
+        yield 'Node software expires in %s (%s)' % (remaining, stamp), color
+
+
+def _difficulty_drop(status, limits):
+    current = status.get('getblockchaininfo', {}).get('difficulty')
+    reference = status.get('reference_difficulty')
+    try:
+        current, reference = float(current), float(reference)
+    except (TypeError, ValueError, OverflowError):
+        return
+    if 0 < current < reference < math.inf:
+        drop = (reference - current) / reference * 100
+        threshold = limits.difficulty_drop_percent
+        if drop >= threshold or math.isclose(drop, threshold, rel_tol=1e-12):
+            blocks = status.get('reference_blocks', g.blocks_per_day)
+            yield 'Difficulty down %.1f%% vs %d block%s ago' % (drop, blocks, '' if blocks == 1 else 's'), 5
+
+
+def _network_alerts(state, chain, limits):
+    if not state.get('online'):
+        return
+    since = state.get('no_peers_since')
+    if state.get('peers') == 0 and since is not None:
+        elapsed = time.monotonic() - since
+        if elapsed >= limits.no_peers_minutes * 60:
+            yield 'No peers connected for ' + duration(elapsed), 5
+
+    height = chain.get('blocks')
+    if (chain.get('initialblockdownload') is not False or not isinstance(height, int)
+            or height <= 0 or chain.get('headers') != height):
+        return
+    # Prefer the actual arrival time. On startup only the block timestamp is known.
+    received = state.get('lastblocktime')
+    block = state.get('blocks', {}).get(str(height), {})
+    if block.get('hash') and chain.get('bestblockhash') and block['hash'] != chain['bestblockhash']:
+        # A reorganization can replace the tip without changing its height.
+        received = None
+        block = {}
+    stamp = received or chain.get('time') or block.get('time')
+    if isinstance(stamp, (int, float)) and stamp > 0:
+        age = time.time() - stamp
+        if age > limits.no_block_minutes * 60:
+            suffix = '' if received else ' (by block timestamp)'
+            yield 'No new block for ' + duration(age) + suffix, 5
+
+
+def _storage_alerts(state, limits):
+    available = state.get('host_samples', {}).get('blocks_free')
+    if not available or not state.get('debug_options', {}).get('local'):
+        return
+    free, percent = available
+    if percent <= limits.free_space_warning_percent:
+        critical = percent <= limits.free_space_critical_percent
+        message = 'Block storage %s, %s free (%.1f%%)' % (
+            'CRITICAL' if critical else 'low', size(free), percent)
+        yield message, 3 if critical else 5
+
+
+def alert_rows(state, detailed=False):
+    """Keep the deadline first and show duplicate daemon messages only once."""
+    limits = state.get('debug_options', {}).get('alerts', DEFAULT_ALERTS)
+    status = state.get('chain_status', {})
+    data = state.get('diagnostics', {}) if detailed else status
+    chain = data.get('getblockchaininfo') or status.get('getblockchaininfo', {})
+    yield from _software_expiry(chain, detailed, limits)
+    yield from _storage_alerts(state, limits)
+    yield from _network_alerts(state, chain, limits)
+    uptime = data.get('uptime', status.get('uptime'))
+    if (chain.get('initialblockdownload') is True and isinstance(uptime, int)
+            and uptime >= limits.ibd_minutes * 60):
+        if 'ibd_since' in status and not (detailed and 'uptime' in data):
+            yield 'Initial block download (IBD) observed for ' + duration(uptime), 5
+        else:
+            yield 'Initial block download (IBD) active, uptime ' + duration(uptime), 5
+    yield from _difficulty_drop(status, limits)
+
+    messages = []
+    for source in (chain, state.get('mininginfo', {}), data.get('getnetworkinfo') or {}):
+        for key in ('warnings', 'errors'):
+            value = source.get(key)
+            for item in (value if isinstance(value, list) else [value]):
+                if isinstance(item, str):
+                    message = ' '.join(item.split())
+                    if message and message not in messages:
+                        messages.append(message)
+    if detailed:
+        for message in messages:
+            yield 'Warning: ' + message, 5
+    elif messages:
+        yield ' | '.join(messages), 5
+
+
 def status_rows(state):
     data = state.get('diagnostics', {})
     net = data.get('getnetworkinfo') or {}
@@ -383,13 +533,7 @@ def status_rows(state):
     yield 'Last snapshot %s%s' % (stamp, '  (cached)' if not online and when else ''), 0
     if not online:
         yield state.get('connection_error', 'Connecting to the node...'), 5
-    warnings = []
-    for source in (net, chain, state.get('mininginfo', {})):
-        value = source.get('warnings') or source.get('errors') or []
-        for warning in ([value] if isinstance(value, str) else value):
-            if warning and warning not in warnings:
-                warnings.append(warning)
-                yield 'Warning: ' + warning, 5
+    yield from alert_rows(state, detailed=True)
 
     yield 'Blockchain', 2
     if blocks is not None and headers is not None:

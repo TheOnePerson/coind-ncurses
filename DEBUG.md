@@ -68,6 +68,62 @@ connectivity, uptime, chain progress, indexes, warnings, peer counts and
 mempool usage where supported. Index percentages compare the indexed height
 with the local block height. The daemon supplies the sync state.
 
+### Warnings on Home and Status
+
+Home shows active warnings above the menu. If space runs out, open
+**Debug** and select **Status** with **Tab** to read the full list.
+The following thresholds are the defaults.
+
+- A synchronized node with equal block and header heights gets a warning
+  after more than 60 minutes without a new block. Until the first block
+  arrives, the viewer uses the block timestamp and labels this estimate.
+- Five consecutive minutes with zero peers trigger a warning. A peer
+  connection or an interruption in RPC monitoring resets the timer.
+- The local block volume gets a yellow warning at 10% free space and a
+  red warning at 5%. The calculation excludes space reserved for the system.
+  Home checks every 30 seconds. Only a volume with detected block files
+  qualifies. See **Block storage** below if the path is missing.
+- Other warnings cover node messages, an initial block download still
+  active after an hour of node uptime, and a mainnet difficulty drop of
+  at least 50% compared with 144 blocks earlier (576 for Litecoin).
+- When the node reports a software expiration date, Status shows it in
+  local time. Home warns in yellow starting 42 days before that date
+  and in red from 14 days before expiration onward.
+
+#### Configuring the warnings
+
+The viewer reads an optional file beside the RPC configuration at startup.
+For `--config /home/andreas/bitcoin.conf` it looks for
+`/home/andreas/bitcoin.alerts.conf`. For `bch.conf` it looks for
+`bch.alerts.conf` in the same directory. Keep these settings separate from
+the node's own configuration.
+
+Copy [alerts.conf.example](alerts.conf.example) or create a file containing
+just the settings you want to change. This example waits 10 minutes for
+peers and warns when free space falls to 15% (yellow) or 7.5% (red).
+
+```ini
+no_peers_minutes = 10
+free_space_warning_percent = 15
+free_space_critical_percent = 7.5
+```
+
+Use `--alerts FILE` to select a different file for a run. It replaces the
+automatically selected file. Omitted values keep their built-in defaults.
+
+```sh
+python3 main.py --config /home/andreas/bitcoin.conf --alerts ~/my-alerts.conf
+```
+
+Days, minutes and block counts must be positive whole numbers. Percentages
+must be greater than zero and at most 100. Use a decimal point and omit the
+percent sign. Each critical threshold must be at or below its warning
+threshold, including when one of the two uses its default. Invalid settings
+produce a startup error. Restart coind-ncurses to apply changes. The node
+can keep running.
+
+### Network and system
+
 **Network & mempool** counts incoming and outgoing connections for IPv4, IPv6
 and Tor. Additional networks appear when connected. Each update uses the full
 peer list, regardless of the filter in Peers. If `getpeerinfo` is unavailable,

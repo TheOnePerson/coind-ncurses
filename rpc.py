@@ -15,6 +15,7 @@ except ImportError:  # Python 2
 
 from anycoinrpc.authproxy import AuthServiceProxy, JSONRPCException
 from console_commands import command_names, prepare_request, rpc_arguments
+from diagnostics import local_rpc
 import global_mod as g
 import peer_info
 import wallet_history
@@ -260,26 +261,73 @@ def _wallet_io(decoded):
     return inputs, len(decoded['vout'])
 
 
+def _optional(call, *args):
+    """Some daemons or restricted accounts don't support all status calls."""
+    try:
+        return call(*args)
+    except JSONRPCException as error:
+        if error.code in (-28, -342, -343):
+            raise
+        return None
+
+
+def chain_status(rpc, previous, lookback=None):
+    """Sample the chain for Home even when Debug has never been opened."""
+    chain = _optional(rpc.getblockchaininfo)
+    if not isinstance(chain, dict):
+        return previous  # A missed sample must not clear an existing deadline.
+    data = {'getblockchaininfo': chain}
+    if chain.get('initialblockdownload') is True:
+        uptime = _optional(rpc.uptime)
+        if not isinstance(uptime, int) or uptime < 0:
+            # Use only continuously observed IBD time if uptime is unavailable.
+            now = time.monotonic()
+            data['ibd_since'] = previous.get('ibd_since', now)
+            uptime = int(now - data['ibd_since'])
+        data['uptime'] = uptime
+
+    # Default to one day's worth of blocks, independent of the hashrate estimates.
+    # Test networks can deliberately switch to minimum difficulty.
+    if lookback is None:
+        lookback = g.blocks_per_day
+    height = chain.get('blocks')
+    if (chain.get('chain') == 'main' and lookback and
+            isinstance(height, int) and height >= lookback and chain.get('difficulty')):
+        data['reference_blocks'] = lookback
+        tip = chain.get('bestblockhash')
+        if (tip and tip == previous.get('getblockchaininfo', {}).get('bestblockhash')
+                and previous.get('reference_blocks') == lookback
+                and 'reference_difficulty' in previous):
+            data['reference_difficulty'] = previous['reference_difficulty']
+        else:
+            blockhash = _optional(rpc.getblockhash, height - lookback)
+            header = _optional(rpc.getblockheader, blockhash) if blockhash else None
+            if isinstance(header, dict) and header.get('difficulty'):
+                data['reference_difficulty'] = header['difficulty']
+    return data
+
+
+def _logpath(info):
+    # Never forward the list of active RPC commands to the UI.
+    if isinstance(info, dict) and isinstance(info.get('logpath'), str):
+        return info['logpath']
+
+
 def diagnostics(rpc):
-    """Optional calls vary by coin, Core version and RPC permissions."""
     data = {}
     for method in ('getnetworkinfo', 'getpeerinfo', 'getblockchaininfo', 'getindexinfo', 'uptime',
                    'getmempoolinfo', 'getrpcinfo'):
-        try:
-            result = getattr(rpc, method)()
-            if method == 'getpeerinfo':
-                # Only send counts to Debug, independently of the Peers screen and its filters.
-                if isinstance(result, list):
-                    data['peer_counts'] = peer_info.network_counts(result)
-            elif method == 'getrpcinfo':
-                # Only keep the log location as a hint for local storage discovery.
-                if isinstance(result, dict) and isinstance(result.get('logpath'), str):
-                    data['logpath'] = result['logpath']
-            else:
-                data[method] = result
-        except JSONRPCException as error:
-            if error.code in (-28, -342, -343):
-                raise
+        result = _optional(getattr(rpc, method))
+        if method == 'getpeerinfo':
+            # Only send counts to Debug, independently of the Peers screen and its filters.
+            if isinstance(result, list):
+                data['peer_counts'] = peer_info.network_counts(result)
+        elif method == 'getrpcinfo':
+            path = _logpath(result)
+            if path:
+                data['logpath'] = path
+        elif result is not None:
+            data[method] = result
     return data
 
 
@@ -419,7 +467,7 @@ def _wait_for_retry(rpc_queue, deadline):
     return True
 
 
-def _session(rpc, interface_queue, rpc_queue, cfg, session):
+def _session(rpc, interface_queue, rpc_queue, cfg, session, difficulty_lookback=None):
     network = rpc.getnetworkinfo()
     interface_queue.put({'getnetworkinfo': network})
     try:
@@ -435,11 +483,20 @@ def _session(rpc, interface_queue, rpc_queue, cfg, session):
         interface_queue.put({'wallet_unavailable': 'wallet disabled'})
 
     height = None
-    next_update = 0
+    next_update = next_status = 0
+    status = {}
+    # Home needs the same block storage hints even if Debug is never opened.
+    logpath = _logpath(_optional(rpc.getrpcinfo)) if local_rpc(cfg) else None
     wallet_cache = {}
     while True:
         if time.monotonic() >= next_update:
+            previous_height = height
             height = update(rpc, interface_queue, core_version, height, wallet_enabled)
+            syncing = status.get('getblockchaininfo', {}).get('initialblockdownload')
+            if time.monotonic() >= next_status or (height != previous_height and not syncing):
+                status = chain_status(rpc, status, difficulty_lookback)
+                interface_queue.put({'chain_status': dict(status, logpath=logpath)})
+                next_status = time.monotonic() + 30
             interface_queue.put({'connection': {'online': True, 'session': session,
                                                 'updated': time.time()}})
             next_update = time.monotonic() + 2
@@ -480,7 +537,7 @@ def _session(rpc, interface_queue, rpc_queue, cfg, session):
             rpc._set_timeout(POLL_TIMEOUT)
 
 
-def loop(interface_queue, rpc_queue, cfg, coinmode=None):
+def loop(interface_queue, rpc_queue, cfg, coinmode=None, difficulty_lookback=None):
     if coinmode is not None:
         g.coinmode = coinmode
         g.init_coinmode()
@@ -492,7 +549,7 @@ def loop(interface_queue, rpc_queue, cfg, coinmode=None):
             rpc = init(interface_queue, cfg, timeout=POLL_TIMEOUT)
             if rpc is None:
                 return
-            _session(rpc, interface_queue, rpc_queue, cfg, session)
+            _session(rpc, interface_queue, rpc_queue, cfg, session, difficulty_lookback)
             return
         except (JSONRPCException, OSError, HTTPException, ValueError) as error:
             deadline = time.monotonic() + RETRY_SECONDS

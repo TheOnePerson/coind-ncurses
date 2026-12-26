@@ -46,16 +46,23 @@ if __name__ == '__main__':
     parser.add_argument("-c", "--config",
                         help="path to config file (i.e. bitcoin.conf|litecoin.conf)",
                         default="bitcoin.conf")
+    parser.add_argument("--alerts", metavar="FILE",
+                        help="warning thresholds (default: optional <config name>.alerts.conf "
+                             "beside --config, e.g. bitcoin.alerts.conf)")
     parser.add_argument("-m", "--mode",
                         help="coin mode, either BTC (default), BCH, BSV, BTG, or LTC",
                         default="BTC")
     parser.add_argument("--wallet", help="name of the loaded wallet to use for RPC calls")
     parser.add_argument("--blocksdir", metavar="PATH",
-                        help="local block file directory for Debug storage statistics")
+                        help="local block file directory for storage warnings and Debug statistics")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--logfile", metavar="PATH", help="read this local debug log in Debug (D)")
     source.add_argument("--journal", metavar="UNIT", help="read this systemd unit with journalctl in Debug (D)")
     args = parser.parse_args()
+    try:
+        alerts = config.read_alerts(args.config, args.alerts)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
 
     # get coin mode
     try:
@@ -78,7 +85,8 @@ if __name__ == '__main__':
     signal.signal(signal.SIGINT, interrupt_signal)
 
     # start RPC thread
-    rpc_process = multiprocessing.Process(target=rpc.loop, args=(interface_queue, rpc_queue, cfg, g.coinmode))
+    rpc_process = multiprocessing.Process(target=rpc.loop, args=(
+        interface_queue, rpc_queue, cfg, g.coinmode, alerts.difficulty_lookback_blocks))
     rpc_process.daemon = True
     rpc_process.start()
 
@@ -98,6 +106,7 @@ if __name__ == '__main__':
     try:
         options = diagnostics.options(cfg, args.logfile, args.journal, config=args.config,
                                       blocksdir=args.blocksdir)
+        options['alerts'] = alerts
         interface.main(interface_queue, rpc_queue, search_queue, options, spend_queue)
     finally:
         spend_queue.put(None)

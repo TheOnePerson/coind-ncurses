@@ -5,6 +5,24 @@ import global_mod as g
 import diagnostics
 import footer
 import os
+from console import _wrap_line
+
+
+def _alert_lines(state, height, width):
+    """Reserve the bottom of Home for warnings, above the navigation bar."""
+    limit = min(8, max(1, height - 12))
+    lines = []
+    for text, color in diagnostics.alert_rows(state):
+        for line in _wrap_line(text, width):
+            if len(lines) == limit:
+                # All messages remain available in the scrollable status view.
+                suffix = ' ... Debug/Status'
+                last, style = lines[-1]
+                lines[-1] = next(_wrap_line(last, width - len(suffix))).rstrip() + suffix, style
+                return lines
+            lines.append((line.rstrip(), color))
+    return lines
+
 
 def draw_window(state, old_window, rpc_queue, do_clear = True):
 
@@ -14,18 +32,14 @@ def draw_window(state, old_window, rpc_queue, do_clear = True):
         old_window.clear()
         old_window.refresh()
 
-    # pad lines are optionial - depending on window size
-    padline = [1, 1, 1, 1]
     (this_y, this_x) = window.getmaxyx()
-    if this_y <= 15:
-        padline[3] = 0
-    if this_y <= 14:
-        padline[2] = 0
-    if this_y <= 13:
-        padline[1] = 0
-    if this_y <= 12:
-        padline[0] = 0
-
+    if state.get('debug_options', {}).get('local'):
+        diagnostics.refresh_host(state)
+    alerts = _alert_lines(state, this_y, this_x - 2)
+    body_height = this_y - len(alerts)
+    # Give up blank lines before hiding optional statistics on small terminals.
+    padline = [int(body_height > 12 + i) for i in range(4)]
+    chain_row = 10 + sum(padline)
 
     testnet = state.get('testnet')
     unit = g.coin_unit_test if testnet else g.coin_unit
@@ -119,12 +133,9 @@ def draw_window(state, old_window, rpc_queue, do_clear = True):
 
             g.addstr_rjust(window, 4 + padline[0], "Age: " + recvdelta_string + " " + stampdelta_string, curses.A_NORMAL, 1)
 
-            if 'chainwork' in blockdata:
+            if 'chainwork' in blockdata and chain_row < body_height:
                 log2_chainwork = math.log(int(blockdata['chainwork'], 16), 2)
-                try:
-                    window.addstr(10 + padline[0] + padline[1] + padline[2] + padline[3], 1, "Chain work: 2**" + "%0.6f" % log2_chainwork)
-                except:
-                    pass
+                window.addstr(chain_row, 1, "Chain work: 2**" + "%0.6f" % log2_chainwork)
 
         diff = int(state['mininginfo']['difficulty'])
         window.addstr(7 + padline[0] + padline[1] + padline[2], 1, "Diff:        " + "{:,d}".format(diff))
@@ -141,6 +152,8 @@ def draw_window(state, old_window, rpc_queue, do_clear = True):
         else:
             break
 
+        if index >= body_height:
+            continue
         rate = state['networkhashps'][block_avg]
         if block_avg != 'diff':
             nextdiff = (rate*600)/(2**32)
@@ -165,10 +178,9 @@ def draw_window(state, old_window, rpc_queue, do_clear = True):
             g.addstr_rjust(window, index, "Hashrate (" + str(block_avg).rjust(4) + "): " + rate_string.rjust(13), curses.A_NORMAL, 1)
         except:
             g.addstr_rjust(window, index, "Hashrate (" + str(block_avg).rjust(4) + "): ?????????????", curses.A_NORMAL, 1)
-        index += 1
-
+    if state['networkhashps'] and chain_row < body_height:
         pooledtx = state['mininginfo']['pooledtx']
-        g.addstr_rjust(window, 10 + padline[0] + padline[1] + padline[2] + padline[3], "Mempool transactions: " + "{:5,d}".format(int(pooledtx)), curses.A_NORMAL, 1)
+        g.addstr_rjust(window, chain_row, "Mempool transactions: " + "{:5,d}".format(int(pooledtx)), curses.A_NORMAL, 1)
         
     if 'totalbytesrecv' in state:
         recvmb = "{:,.2f}".format(float(state['totalbytesrecv']*1.0/1048576))
@@ -176,21 +188,19 @@ def draw_window(state, old_window, rpc_queue, do_clear = True):
         recvsent_string = "D/U: " + recvmb + " / " + sentmb + " MB"
         g.addstr_rjust(window, 0, recvsent_string, curses.A_BOLD, 1)
 
-    if 'estimatefee' in state:
+    if 'estimatefee' in state and chain_row + 1 < body_height:
         string = "estimatefee:"
         for item in state['estimatefee']:
             if item['value'] is not None:
                 if item['value'] > 0:
                     string += " (" + str(item['blocks']) + ")" + "%4.2f" % (item['value']*1000) + " m" + unit
         if len(string) > 12:
-            g.addstr_rjust(window, 11 + padline[0] + padline[1] + padline[2] + padline[3], string, curses.A_NORMAL, 1)
+            g.addstr_rjust(window, chain_row + 1, string, curses.A_NORMAL, 1)
 
-    if 'mininginfo' in state:
-        errors = state['mininginfo'].get('errors') or state['mininginfo'].get('warnings')
-        if isinstance(errors, list):
-            errors = ' | '.join(errors)
-        if errors:
-            window.addstr(this_y - 1, 1, errors[:g.x - 3], curses.color_pair(5) + curses.A_BOLD + curses.A_REVERSE)
+    if alerts:
+        window.attrset(curses.A_NORMAL)
+        for y, (line, color) in enumerate(alerts, body_height):
+            window.addstr(y, 1, line, curses.color_pair(color) | curses.A_BOLD | curses.A_REVERSE)
 
     window.refresh()
     footer.draw_window(state, rpc_queue)

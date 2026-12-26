@@ -1,0 +1,23 @@
+# Optional coind-ncurses thresholds. For --config /path/bitcoin.conf,
+# copy this file to /path/bitcoin.alerts.conf or use --alerts FILE.
+# Keep only the settings you want to change. Restart coind-ncurses to reload.
+
+# Days before the node software expires. Red must be at or below yellow.
+expiry_warning_days = 42
+expiry_critical_days = 14
+
+# Whole minutes of node uptime during initial block download, time since
+# the last block on a synced node, and continuous time with zero peers.
+ibd_minutes = 60
+no_block_minutes = 60
+no_peers_minutes = 5
+
+# Percent drop on mainnet. Omit the block count for the coin's default
+# (144 blocks for BTC/BCH, 576 for LTC).
+difficulty_drop_percent = 50
+# difficulty_lookback_blocks = 144
+
+# Free space on the block volume, as percentages. Red must be at or below
+# yellow. Decimal points are allowed, for example 7.5.
+free_space_warning_percent = 10
+free_space_critical_percent = 5

@@ -101,6 +101,8 @@ def resize(s, state, window, rpc_queue):
 def getnetworkinfo(s, state, window, rpc_queue):
     version = s['getnetworkinfo']['version']
     state['subversion'] = s['getnetworkinfo'].get('subversion')
+    # A new RPC session may be using a different data directory.
+    state.get('diagnostics', {}).pop('logpath', None)
     if 'getnetworkinfo' in state.get('diagnostics', {}):
         # A reconnect may be the first report from an upgraded node.
         state['diagnostics']['getnetworkinfo'] = s['getnetworkinfo']
@@ -116,6 +118,10 @@ def getnetworkinfo(s, state, window, rpc_queue):
 
 def getconnectioncount(s, state, window):
     state['peers'] = s['getconnectioncount']
+    if state['peers'] == 0:
+        state.setdefault('no_peers_since', time.monotonic())
+    else:
+        state.pop('no_peers_since', None)
 
 def getbalance(s, state, window):
     state['balance'] = s['getbalance']
@@ -591,6 +597,7 @@ def connection(event, state, window, rpc_queue):
                       addresses=state.get('wallet', {}).get('mode') == 'addresses')
     else:
         state.pop('loading', None)
+        state.pop('no_peers_since', None)
         state.update(connection_error=event['error'], retry_at=event['retry_at'])
         state.pop('rpc_error', None)
         state.pop('newtransaction', None)
@@ -618,6 +625,7 @@ def queue(state, window, interface_queue, rpc_queue=None):
         if 'resize' in s: resize(s, state, window, rpc_queue)
         elif 'connection' in s: connection(s['connection'], state, window, rpc_queue)
         elif 'uncertain_result' in s: state['uncertain_result'] = True
+        elif 'chain_status' in s: state['chain_status'] = s['chain_status']
         elif 'diagnostics' in s:
             state.update(diagnostics=s['diagnostics'], diagnostics_time=s['timestamp'],
                          diagnostics_pending=False, debug_redraw=True)

@@ -38,11 +38,17 @@ class LogTests(unittest.TestCase):
         start = self.reader.top
         return [r[2] for r in self.reader.rows[start:start + self.reader.height]]
 
+    def scan_step(self):
+        # Allow exactly one checkpoint per UI tick, independent of CPU speed.
+        with patch('logview.time.monotonic', side_effect=[0, 0, 1]):
+            self.assertTrue(self.reader.poll())
+        return self.reader.scan_progress
+
     def test_scans_agree_across_chunk_boundaries_and_partial_utf8_lines(self):
         data = ('\n\nabc\r\nGrüße\n' + 'x' * 17000 + '\nend').encode()
         with patch.object(logview, 'CHUNK', logview.MAX_LINE + 8):
-            forward = list(filter(None, logview.lines(io.BytesIO(data), 0, len(data))))
-            backward = list(filter(None, logview.lines(io.BytesIO(data), 0, len(data), True)))
+            forward = [r for r in logview.lines(io.BytesIO(data), 0, len(data)) if r[2] is not None]
+            backward = [r for r in logview.lines(io.BytesIO(data), 0, len(data), True) if r[2] is not None]
         self.assertEqual(forward, backward[::-1])
         self.assertEqual([entry[2] for entry in forward[:4]], ['', '', 'abc', 'Grüße'])
         self.assertTrue(forward[-2][2].endswith('[line truncated]'))
@@ -140,15 +146,57 @@ class LogTests(unittest.TestCase):
             self.assertEqual(self.rows()[0], data[3])
             self.assertTrue(self.reader.notice)
 
+    def test_search_progress_counts_bytes_in_both_directions_and_resets(self):
+        self.path.write_bytes(b'first\n' * 256 + b'x\n' * 512)
+        self.rows()
+        self.reader.search('first')
+        self.assertEqual(self.reader.scan_progress, 0)
+        self.assertEqual(self.scan_step(), 0.2)
+        self.assertEqual(self.scan_step(), 0.4)
+        self.assertEqual(self.rows(), ['first'] * 5)
+        self.assertIsNone(self.reader.scan_progress)
+
+        self.reader.search('absent')
+        self.reader.home()
+        self.assertEqual(self.scan_step(), 0.6)
+        self.assertEqual(self.scan_step(), 0.8)
+        self.assertFalse(self.rows())
+        self.assertIsNone(self.reader.scan_progress)
+
+    def test_progress_across_chunks_and_line_or_time_jumps(self):
+        self.path.write_bytes(b'x' * (4 * logview.CHUNK))
+        self.rows()
+        self.reader.search('absent')
+        self.assertEqual(self.scan_step(), 0.25)
+        self.reader.jump('2')
+        self.assertEqual(self.scan_step(), 0.25)
+        self.reader.jump('12:00')
+        # With no timestamp the clock lookup scans backwards, then forwards.
+        self.assertEqual([self.scan_step() for _ in range(7)], [i / 8 for i in range(1, 8)])
+        self.assertFalse(self.rows())
+        self.assertIsNone(self.reader.scan_progress)
+
+    def test_paging_progress_uses_only_the_range_outside_the_loaded_page(self):
+        self.path.write_bytes(b'x\n' * 512 + b'hit\n' * 64 + b'x\n' * 512)
+        self.rows()
+        self.reader.search('hit')
+        self.assertEqual(self.rows(), ['hit'] * 5)
+        self.reader.scroll(-64)
+        self.assertEqual(self.scan_step(), 0.5)
+        self.reader.home()
+        self.assertEqual(self.rows(), ['hit'] * 5)
+        self.reader.scroll(64)
+        self.assertEqual(self.scan_step(), 0.5)
+
     def test_sparse_search_can_be_cancelled_and_retains_bounded_page(self):
         self.path.write_bytes(b'line\n' * 350000)
         self.rows()
         self.reader.search('absent')
-        with patch('logview.time.monotonic', side_effect=[0, 0, 1]):
-            self.reader.poll()
+        self.assertGreater(self.scan_step(), 0)
         self.assertIsNotNone(self.reader.scan)
         self.reader.cancel()
         self.assertIsNone(self.reader.scan)
+        self.assertIsNone(self.reader.scan_progress)
         self.assertFalse(self.reader.rows)
 
     def test_control_codes_and_escape_sequences_are_never_sent_to_the_terminal(self):
@@ -225,6 +273,7 @@ class DebugViewTests(unittest.TestCase):
                     (False, 1, 'PAUSED   +1 line', 5, False),
                     (False, 42, 'PAUSED   +42 lines', 5, True)):
                 log.follow, log.new, log.scan = follow, count, scanning
+                log.scan_progress = 0.375 if scanning else None
                 win.reset_mock()
                 with patch.object(g, 'x', width):
                     debug_view._draw_header(win, log)
@@ -233,7 +282,9 @@ class DebugViewTests(unittest.TestCase):
                 win.addstr.assert_any_call(0, width - len(hints) - 1, hints, curses.A_BOLD)
                 win.addstr.assert_any_call(0, 16, label, curses.A_BOLD | (color << 8))
                 if scanning:
-                    win.addstr.assert_any_call(0, 16 + len(label), '  scanning...', curses.A_BOLD)
+                    progress = '  scan 37.5 %' if width == 79 else '  scanning... (37.5 %)'
+                    win.addstr.assert_any_call(0, 16 + len(label), progress, curses.A_BOLD)
+                    self.assertLess(16 + len(label) + len(progress), width - len(hints) - 1)
 
             win.reset_mock()
             with patch.object(g, 'x', width):

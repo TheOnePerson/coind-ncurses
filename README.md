@@ -1,4 +1,4 @@
-# coind-ncurses v0.5.0
+# coind-ncurses v0.7.0
 
 For everyone who does not want to manage the BTC/BCH/BSV/BTG/LTC deamon (aka 'bitcoind') by a bloated desktop application: a python ncurses front-end for the console. Uses the JSON-RPC API.
 

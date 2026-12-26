@@ -41,15 +41,9 @@ def close(state):
 
 def _status(state, rpc_queue):
     now = time.monotonic()
-    data = state.get('diagnostics', {})
-    source = (data.get('logpath'), (data.get('getblockchaininfo') or {}).get('chain'))
     refresh = now >= state.get('next_diagnostics', 0)
-    if not refresh and source == state.get('host_source'):
+    if not diagnostics.refresh_host(state, force=refresh):
         return False
-    state['host_source'] = source
-    state['host_rows'] = diagnostics.host_rows(
-        state.get('debug_options', {}), state.setdefault('host_samples', {}),
-        logpath=source[0], chain=source[1])
     if refresh:
         state['next_diagnostics'] = now + _STATUS_REFRESH_SECONDS
     if refresh and state.get('online') and not state.get('diagnostics_pending'):
@@ -83,9 +77,14 @@ def _draw_header(win, log=None):
         mode = 'LIVE' if log.follow else 'PAUSED   +%d line%s' % (log.new, '' if log.new == 1 else 's')
         x = 1 + len(title) + 4
         win.addstr(0, x, mode, curses.A_BOLD | curses.color_pair(1 if log.follow else 5))
-        scan = '  scanning...'
-        if log.scan and x + len(mode) + len(scan) < g.x - len(hints) - 1:
-            win.addstr(0, x + len(mode), scan, curses.A_BOLD)
+        if log.scan:
+            x += len(mode)
+            room = g.x - len(hints) - x - 2
+            percent = '%.1f %%' % min(99.9, 100 * log.scan_progress)
+            for label in ('  scanning... (%s)' % percent, '  scan ' + percent, '  ' + percent):
+                if len(label) <= room:
+                    win.addstr(0, x, label, curses.A_BOLD)
+                    break
     win.addstr(0, 1, title, curses.A_BOLD)
     g.addstr_rjust(win, 0, hints, curses.A_BOLD, 1)
 
@@ -229,7 +228,7 @@ def handle_key(key, state, window, rpc_queue):
             action, prompt = {
                 '/': (log.search, 'Search (* clears): '),
                 'i': (log.set_filter, 'Filter (all/error/warning/block/net/wallet/[category]): '),
-                'g': (log.jump, 'Line or [YYYY-MM-DD] HH:MM[:SS]: '),
+                'g': (log.jump, 'Line or [YYYY-MM-DD] [HH:MM[:SS]]: '),
             }[chr(key).lower()]
             value = getstr.getstr(None, g.y - 1, 0, prompt=prompt, clear_on_exit=True)
             if value:

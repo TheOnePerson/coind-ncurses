@@ -39,7 +39,7 @@ def _decode(data):
 
 
 def lines(stream, start, end, reverse=False):
-    """Yield (start, end, text) records and periodic None checkpoints in either direction."""
+    """Yield (start, end, text), with (position, position, None) at chunk boundaries."""
     if not reverse:
         stream.seek(start)
         pos = start
@@ -50,7 +50,7 @@ def lines(stream, start, end, reverse=False):
             first = data
             pos += len(data)
             while pos < end and not data.endswith(b'\n'):
-                yield None
+                yield pos, pos, None
                 data = stream.readline(min(end - pos, CHUNK))
                 if not data:
                     return
@@ -78,13 +78,13 @@ def lines(stream, start, end, reverse=False):
             rest = b''
             line_end = left
             right = i
-        yield None
+        yield pos, pos, None
     if start < end:
         yield start, line_end, _decode(rest)
 
 
 def line_offset(stream, end, number):
-    """Skip whole chunks while looking for a physical line, independent of filters."""
+    """Yield fractions of the file skipped, then return the physical line's offset."""
     stream.seek(0)
     remaining = number - 1
     while remaining and stream.tell() < end:
@@ -99,7 +99,7 @@ def line_offset(stream, end, number):
                 offset = chunk.index(b'\n', offset) + 1
             return start + offset
         remaining -= count
-        yield
+        yield (start + len(chunk)) / end
     return stream.tell()
 
 
@@ -184,6 +184,7 @@ class LogView:
         self.identity = None
         self.signature = b''
         self.scan = None
+        self.scan_progress = None
         self.older = self.newer = False
         self.next_poll = 0
         self.tail_start = 0
@@ -198,6 +199,7 @@ class LogView:
         if self.scan:
             self.scan.close()
             self.scan = None
+            self.scan_progress = None
 
     def resize(self, width, height):
         if (width, height) != (self.width, self.height):
@@ -272,7 +274,8 @@ class LogView:
                 self.error = ''
             # Yield to ncurses between chunks, even when a search has no matches.
             while self.scan and time.monotonic() - now < 0.008:
-                if next(self.scan, True):
+                self.scan_progress = next(self.scan, None)
+                if self.scan_progress is None:
                     self.scan = None
         except (OSError, ValueError) as error:
             self.close()
@@ -338,6 +341,7 @@ class LogView:
         self.cancel()
         if self.identity is not None:
             self.scan = self._load(action, arg)
+            self.scan_progress = 0.0
 
     def _load(self, action, arg):
         reverse = action in ('older', 'tail', 'append')
@@ -348,6 +352,9 @@ class LogView:
             start = self.rows[-1][1]
         elif action in ('append', 'from'):
             start = arg
+        # A scan can finish early once enough matches fill the page. Measure
+        # the fraction of the original byte range examined, including skipped lines.
+        total = end - start
         found = []
         remaining = max(64, self.height * 2)
         query = self.query.casefold()
@@ -358,25 +365,28 @@ class LogView:
                 dest = None
             if isinstance(dest, str) and ':' in dest and '-' not in dest:
                 # A bare clock time refers to the last dated day in the log.
-                for i, record in enumerate(lines(stream, 0, end, True)):
-                    if i % 256 == 255 or record is None:
-                        yield
-                    if record:
-                        match = STAMP.match(record[2])
+                left = end
+                for i, (left, _, text) in enumerate(lines(stream, 0, end, True)):
+                    if i % 256 == 255 or text is None:
+                        yield (end - left) / (2 * end)
+                    if text is not None:
+                        match = STAMP.match(text)
                         if match:
                             dest = match[1] + ' ' + dest
                             break
+                # Count only the part actually read backwards before the forward pass.
+                total += end - left
             if action in ('tail', 'append'):
                 self.tail_start = end
             number = 0
-            for record in lines(stream, start, end, reverse):
-                if record is None:
-                    yield
-                    continue
-                number += 1
-                if number % 256 == 0:
-                    yield
-                left, right, text = record
+            for left, right, text in lines(stream, start, end, reverse):
+                if text is not None:
+                    number += 1
+                if text is None or number % 256 == 0:
+                    unread = left - start if reverse else end - right
+                    yield (total - unread) / total
+                    if text is None:
+                        continue
                 if number == 1 and action in ('tail', 'append'):
                     stream.seek(end - 1)
                     if stream.read(1) != b'\n':
