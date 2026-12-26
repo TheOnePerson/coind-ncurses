@@ -53,6 +53,36 @@ class WalletHistoryTests(unittest.TestCase):
             self.assertEqual([e['Type'] for e in data['csv_data']], ['receive', 'send', 'receive'])
             self.assertEqual(self.send['category'], 'send')
 
+    def test_verbose_wallet_details_keep_notes_and_use_available_output_metadata(self):
+        receive = dict(self.previous, label='Income', blockheight=981555, blockindex=0)
+        send = dict(self.send, comment='Transfer to bitcoin.de', to='Bitcoin.de')
+        self.assertEqual(process._wallet_detail(receive, 'BTC', 67),
+                         'Label: Income  Block 981555  Tx index 0  Output 0')
+        detail = process._wallet_detail(send, 'BTC', 67)
+        self.assertIn('Transfer to bitcoin.de  To: Bitcoin.de', detail)
+        self.assertIn('Tx fee 0.00001605 BTC', detail)
+        self.assertIn('Output 0', process._wallet_detail(self.previous, 'BCH', 67))
+        pending = dict(self.previous, confirmations=0, comment=None, to='Bob', vout=2)
+        self.assertEqual(process._wallet_detail(pending, 'BCH', 67), 'To: Bob  Unconfirmed  Output 2')
+        self.assertIn('Abandoned', process._wallet_detail(dict(pending, abandoned=True), 'BCH', 67))
+
+    def test_verbose_long_notes_remain_on_one_line_and_keep_both_fields(self):
+        send = dict(self.send, comment='Note\n\x1b[2J' + 'x'*80, to='Recipient' + 'y'*80)
+        detail = process._wallet_detail(send, 'BTC', 67)
+        self.assertIn('Note', detail)
+        self.assertIn('To: Recipient', detail)
+        self.assertTrue(detail.isprintable())
+        self.assertLessEqual(len(detail), 67)
+        self.assertEqual(send['to'], 'Recipient' + 'y'*80)
+
+    def test_self_transfer_preserves_destination_label_and_credit_metadata(self):
+        credit = dict(self.receive, label='Savings', to='My wallet')
+        row, = wallet_history.transaction_rows([self.send, credit], {})
+        detail = process._wallet_detail(row, 'BTC', 67)
+        self.assertIn('Label: Savings', detail)
+        self.assertIn('My transfer  To: My wallet', detail)
+        self.assertNotIn('label', self.send)
+
     def test_fee_is_counted_once_for_several_destinations(self):
         another_send = payment('a' * 64, 'send', '-2', 'other', 1, fee=self.fee)
         another_receive = payment('a' * 64, 'receive', '2', 'other', 1)
@@ -62,6 +92,7 @@ class WalletHistoryTests(unittest.TestCase):
         self.assertEqual(combined['moved'], Decimal('2.78622163'))
         self.assertEqual(combined['destinations'], 2)
         self.assertNotIn('address', combined)
+        self.assertNotIn('vout', combined)
         # A payment to a third party alongside a wallet output is not internal.
         mixed = wallet_history.transaction_rows([self.send, another_send, self.receive], {})
         self.assertNotIn('self-transfer', [e['category'] for e in mixed])

@@ -231,9 +231,8 @@ class TransactionJumpTests(unittest.TestCase):
         self.assertEqual((data['cursor'], data['offset']), (0, 0))
         self.press(curses.KEY_NPAGE)
         self.press('v')
-        events = Queue()
-        rpc.handle_request(Mock(), events, self.out.get_nowait(), 320100, 1)
-        process.queue(self.state, self.screen, events, self.out)
+        self.assertTrue(self.out.empty())
+        self.assertFalse(any('wrk...' in call.args[2] for call in self.windows[g.y - 1].addstr.call_args_list))
         self.assertEqual((data['verbose'], data['cursor'], data['offset']), (1, 4, 20))
         self.press(curses.KEY_NPAGE)
         self.assertEqual((data['cursor'], data['offset']), (7, 35))
@@ -246,6 +245,27 @@ class TransactionJumpTests(unittest.TestCase):
         self.assertEqual(data['cursor'], 15)
         self.press('\n')
         self.assertEqual(self.out.get_nowait(), {'txid': self.ids[3], 'blockhash': 'block3'})
+
+    def test_wallet_verbose_is_local_and_does_not_change_addresses_or_offline_indicator(self):
+        self.state.update(mode='wallet', online=True)
+        entries = [dict(txid=txid, time=i, category='receive', amount=1,
+                        confirmations=10-i, blockheight=40+i, vout=i) for i, txid in enumerate(self.ids[:3])]
+        process.listsinceblock({'listsinceblock': dict(transactions=entries)}, self.state, self.screen, self.out)
+        data = self.state['wallet']
+        self.press(curses.KEY_END)
+        self.press('V')
+        self.assertEqual((data['cursor'], data['verbose']), (2, 1))
+        self.windows[4].addstr.assert_any_call(4, 3, '        Block 40  Output 0', ANY)
+        self.press('v')
+        self.assertEqual((data['cursor'], data['verbose']), (2, 0))
+        self.state.update(online=False, updated=100)
+        self.press('V')
+        self.assertEqual((data['cursor'], data['verbose']), (2, 1))
+        self.assertTrue(any('offline' in c.args[2] for c in self.windows[g.y - 1].addstr.call_args_list))
+        data['mode'] = 'addresses'
+        self.press('v')
+        self.assertEqual(data['verbose'], 1)
+        self.assertTrue(self.out.empty())
 
     def test_wallet_paging_addresses_and_empty_views_at_minimum_size(self):
         self.state['mode'] = 'wallet'

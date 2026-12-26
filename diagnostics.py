@@ -518,6 +518,25 @@ def alert_rows(state, detailed=False):
         yield ' | '.join(messages), 5
 
 
+def _threshold_rows(limits):
+    """Display the effective settings, including defaults for omitted keys."""
+    def days(value):
+        return '%d day%s' % (value, '' if value == 1 else 's')
+
+    blocks = limits.difficulty_lookback_blocks or g.blocks_per_day
+    yield 'Warning thresholds', 2
+    yield 'Config file   ' + str(limits.source_path or 'Built-in defaults (no file loaded)'), 0
+    yield 'Expiry        Yellow <= %s   Red <= %s' % (
+        days(limits.expiry_warning_days), days(limits.expiry_critical_days)), 0
+    yield 'Block storage Yellow <= %s%% free   Red <= %s%% free' % (
+        limits.free_space_warning_percent, limits.free_space_critical_percent), 0
+    yield 'Initial sync  IBD active at >= %d min of uptime' % limits.ibd_minutes, 0
+    yield 'No new block  > %d min when synced' % limits.no_block_minutes, 0
+    yield 'No peers      >= %d min' % limits.no_peers_minutes, 0
+    interval = '%d block%s' % (blocks, '' if blocks == 1 else 's') if blocks else 'one day of blocks'
+    yield 'Difficulty    Drop >= %s%% over %s (mainnet)' % (limits.difficulty_drop_percent, interval), 0
+
+
 def status_rows(state):
     data = state.get('diagnostics', {})
     net = data.get('getnetworkinfo') or {}
@@ -558,3 +577,4 @@ def status_rows(state):
     yield 'Local system' if state.get('debug_options', {}).get('local') else 'System', 2
     for row in state.get('host_rows', []):
         yield row, 0
+    yield from _threshold_rows(state.get('debug_options', {}).get('alerts', DEFAULT_ALERTS))

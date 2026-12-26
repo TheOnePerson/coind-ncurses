@@ -32,8 +32,39 @@ class AlertConfigTests(unittest.TestCase):
                          config.AlertThresholds(free_space_critical_percent=7.5))
         self.assertEqual(config.read_alerts(self.node_config.with_name('bitcoin.conf')), config.DEFAULT_ALERTS)
 
+    @patch.object(g, 'blocks_per_day', 576)
+    def test_status_shows_actual_source_and_effective_limits_without_rereading(self):
+        def display(limits):
+            state = dict(debug_options={'alerts': limits})
+            return '\n'.join(text for text, _ in diagnostics.status_rows(state))
+
+        defaults = display(config.read_alerts(self.node_config))
+        self.assertIn('Built-in defaults (no file loaded)', defaults)
+        self.assertIn('Drop >= 50% over 576 blocks', defaults)
+        self.alerts.write_text('no_peers_minutes=8\n')
+        automatic = config.read_alerts(self.node_config)
+        self.alerts.unlink()
+        text = display(automatic)
+        self.assertIn(str(self.alerts.absolute()), text)
+        self.assertIn('No peers      >= 8 min', text)
+        self.assertIn('No new block  > 60 min', text)
+
+        custom = self.alerts.with_name('manual config.conf')
+        custom.write_text('expiry_warning_days=45\nexpiry_critical_days=1\n'
+                          'free_space_warning_percent=19.25\nfree_space_critical_percent=7.5\n'
+                          'no_block_minutes=90\nibd_minutes=40\n'
+                          'difficulty_drop_percent=33.5\ndifficulty_lookback_blocks=72\n')
+        text = display(config.read_alerts(self.node_config, custom))
+        self.assertIn(str(custom.absolute()), text)
+        self.assertIn('Yellow <= 45 days   Red <= 1 day', text)
+        self.assertIn('Yellow <= 19.25% free   Red <= 7.5% free', text)
+        self.assertIn('>= 40 min of uptime', text)
+        self.assertIn('No new block  > 90 min', text)
+        self.assertIn('No peers      >= 5 min', text)
+        self.assertIn('Drop >= 33.5% over 72 blocks', text)
+
     def test_invalid_settings_are_reported_with_the_file_name(self):
-        for text in ('no_peers_minutes', 'no_peer_minutes=5', 'ibd_minutes=0', 'ibd_minutes=2.5',
+        for text in ('source_path=1', 'no_peers_minutes', 'no_peer_minutes=5', 'ibd_minutes=0', 'ibd_minutes=2.5',
                      'difficulty_lookback_blocks=-3', 'difficulty_drop_percent=NaN',
                      'difficulty_drop_percent=101', 'free_space_warning_percent=inf',
                      'expiry_critical_days=43', 'free_space_warning_percent=4',

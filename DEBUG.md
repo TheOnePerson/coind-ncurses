@@ -92,6 +92,11 @@ The following thresholds are the defaults.
 
 #### Configuring the warnings
 
+Press **End** on the status page to see **Warning thresholds**. This section
+shows the file loaded at startup, or indicates that built-in defaults are in
+use. It lists the effective limits, including the comparison interval for
+the selected coin. Refreshing Status does not reload the file.
+
 The viewer reads an optional file beside the RPC configuration at startup.
 For `--config /home/andreas/bitcoin.conf` it looks for
 `/home/andreas/bitcoin.alerts.conf`. For `bch.conf` it looks for

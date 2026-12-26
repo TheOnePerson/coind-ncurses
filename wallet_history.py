@@ -51,8 +51,19 @@ def transaction_rows(entries, counts):
             row.update(category='self-transfer', amount=0, moved=sum(e['amount'] for e in credits),
                        fee=fee, counts=counts.get(txid), destinations=len(destinations),
                        involvesWatchonly=any(e.get('involvesWatchonly') for e in group))
+            for key in ('comment', 'to'):
+                if not row.get(key):
+                    row[key] = next((e[key] for e in group if e.get(key)), '')
+            # A single destination's address-book label may only be on the credit.
             if len(destinations) > 1:
                 row.pop('address', None)
+                row.pop('label', None)
+                row.pop('account', None)
+            elif not row.get('label'):
+                row['label'] = next((e.get('label') or e.get('account') for e in credits
+                                     if e.get('label') or e.get('account')), '')
+            if len(credits) > 1:
+                row.pop('vout', None)
             group = [row]
 
         # No intermediate subtotals between outputs of a single transaction.

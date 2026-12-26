@@ -286,15 +286,17 @@ def backupwallet(s, state, window, rpc_queue):
             rpc_queue.put('getwalletinfo')
             rpc_queue.put('listsinceblock')
 
-def wallet_toggle_tx(s, state, window, rpc_queue):
+def wallet_toggle_tx(state, rpc_queue):
+    """Toggle details already in the wallet snapshot without queuing an RPC."""
     data = state.get('wallet', {})
-    if state['mode'] == 'wallet' and data.get('mode') == 'tx':
-        # Keep the same transaction selected when its comment line is toggled.
+    if data.get('mode') == 'tx' and 'transactions' in data:
+        # Keep the same transaction selected when its detail line is toggled.
         old_height = 4 + data['verbose']
         data['verbose'] = 1 - data['verbose']
         data['offset'] = data['offset'] * (4 + data['verbose']) // old_height
         wallet_transaction_lines(state)
         wallet.draw_transactions(state)
+        footer.draw_window(state, rpc_queue)
 
 
 def watch_only(entry, state):
@@ -323,6 +325,53 @@ def listsinceblock(s, state, window, rpc_queue):
     wallet_transaction_lines(state)
     if state['mode'] == 'wallet':
         wallet.draw_window(state, window, rpc_queue)
+
+
+def _wallet_detail(entry, unit, width):
+    """Keep wallet notes readable and fill spare space with complete RPC fields."""
+    def clean(value):
+        text = ' '.join(_wallet_text(value or '').split())
+        return ''.join(char for char in text if char.isprintable())
+
+    def fit(text, limit):
+        return text if len(text) <= limit else text[:limit - 3] + '...'
+
+    comment = clean(entry.get('comment'))
+    recipient = clean(entry.get('to'))
+    label = clean(entry.get('label') or entry.get('account'))
+    if comment and recipient:
+        # Share the line if both are long. A short recipient leaves room for the note.
+        space = width - len('  To: ')
+        right = min(len(recipient), max(space // 2, space - len(comment)))
+        text = fit(comment, space - right) + '  To: ' + fit(recipient, right)
+    else:
+        text = fit('To: ' + recipient if recipient else comment, width)
+    if label and label.casefold() not in (comment.casefold(), recipient.casefold()):
+        caption = 'Label: ' + label
+        if not text:
+            text = fit(caption, width)
+        elif len(caption) + 2 + len(text) <= width:
+            text = caption + '  ' + text
+
+    fields = []
+    if entry.get('abandoned'):
+        fields.append('Abandoned')
+    elif entry.get('replaced_by_txid'):
+        fields.append('Replaced')
+    elif entry['confirmations'] < 0 or entry.get('mempoolconflicts'):
+        fields.append('Conflicted')
+    elif not entry['confirmations']:
+        fields.append('Unconfirmed')
+    if entry['category'] == 'send' and entry.get('fee') is not None:
+        fields.append('Tx fee {:.8f} {}'.format(abs(entry['fee']), unit))
+    for key, name in (('blockheight', 'Block'), ('blockindex', 'Tx index'), ('vout', 'Output')):
+        if entry.get(key) is not None:
+            fields.append('{} {}'.format(name, entry[key]))
+    for field in fields:
+        candidate = text + '  ' + field if text else field
+        if len(candidate) <= width:
+            text = candidate
+    return text or 'No additional wallet details'
 
 
 def wallet_transaction_lines(state):
@@ -372,12 +421,7 @@ def wallet_transaction_lines(state):
         line(destination, color)
 
         if data['verbose']:
-            comment = _wallet_text(entry.get('comment', ''))
-            recipient = _wallet_text(entry.get('to', ''))
-            if recipient:
-                limit = (width - len(indent) - 5) // 2
-                comment = comment[:limit].ljust(limit) + ' To: ' + recipient[:limit]
-            line(indent + comment if comment else '', color)
+            line(indent + _wallet_detail(entry, unit, width - len(indent)), color)
 
         if not internal:
             line('')
@@ -648,7 +692,6 @@ def queue(state, window, interface_queue, rpc_queue=None):
         elif 'importaddress' in s: importaddress(s, state, window, rpc_queue)
         elif 'getchaintips' in s: getchaintips(s, state, window, rpc_queue)
         elif 'listsinceblock' in s: listsinceblock(s, state, window, rpc_queue)
-        elif 'wallet_toggle_tx' in s: wallet_toggle_tx(s, state, window, rpc_queue)
         elif 'listreceivedbyaddress' in s: listreceivedbyaddress(s, state, window, rpc_queue)
         elif 'lastblocktime' in s: lastblocktime(s, state, window)
         elif 'txid' in s: txid(s, state, window, rpc_queue)

@@ -379,8 +379,6 @@ def handle_request(rpc, interface_queue, s, core_version, blockcount, wallet_cac
     elif 'importaddress' in s:
         result = import_address(rpc, s['importaddress'], core_version)
         interface_queue.put({'importaddress': result})
-    elif 'wallet_toggle_tx' in s:
-        interface_queue.put(s)
     elif 'sendtoaddress' in s:
         if 'walletpassphrase' in s:
             rpc.walletpassphrase(s['walletpassphrase'], 60)

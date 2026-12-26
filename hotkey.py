@@ -394,10 +394,7 @@ def toggle_verbose_mode(state, window, rpc_queue):
                     footer.draw_window(state, rpc_queue)
 
     elif state['mode'] == "wallet":
-        if 'wallet' in state:
-            if 'transactions' in state['wallet']:
-                rpc_queue.put('wallet_toggle_tx')
-                footer.draw_window(state, rpc_queue)
+        process.wallet_toggle_tx(state, rpc_queue)
 
 def browse_block(state, window, rpc_queue, step):
     blocks = state.get('blocks', {})
@@ -551,7 +548,9 @@ def check(state, window, rpc_queue):
         # Keep cached lists scrollable, without launching RPC dialogs or searches.
         if 'updated' not in state:
             return False
-        if key in (curses.KEY_ENTER, 10, 13) or key in map(ord, 'aAsSxXlLjJkKvVgG'):
+        if key in (ord('v'), ord('V')) and state['mode'] != 'wallet':
+            return False
+        if key in (curses.KEY_ENTER, 10, 13) or key in map(ord, 'aAsSxXlLjJkKgG'):
             return False
 
     if key in keymap:

@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
@@ -15,6 +15,8 @@ class AlertThresholds:
     difficulty_lookback_blocks: Optional[int] = None  # Use the coin's blocks per day.
     free_space_warning_percent: float = 10
     free_space_critical_percent: float = 5
+    # Record the file actually read at startup, even if it is later moved.
+    source_path: Optional[Path] = field(default=None, compare=False)
 
 
 DEFAULT_ALERTS = AlertThresholds()
@@ -43,7 +45,7 @@ def read_alerts(config_file, filename=None):
         key = key.strip()
         if not separator or not key:
             raise ValueError(f'{where}: expected name=value')
-        if key not in vars(DEFAULT_ALERTS):
+        if key == 'source_path' or key not in vars(DEFAULT_ALERTS):
             raise ValueError(f'{where}: unknown alert setting {key!r}')
         if key in values:
             raise ValueError(f'{where}: duplicate alert setting {key!r}')
@@ -57,7 +59,7 @@ def read_alerts(config_file, filename=None):
             raise ValueError(f'{where}: {key} must be {expected}') from None
         values[key] = value
 
-    thresholds = AlertThresholds(**values)
+    thresholds = AlertThresholds(**values, source_path=path.absolute())
     if thresholds.expiry_critical_days > thresholds.expiry_warning_days:
         raise ValueError(f'{path}: expiry_critical_days must not exceed expiry_warning_days')
     if thresholds.free_space_critical_percent > thresholds.free_space_warning_percent:
