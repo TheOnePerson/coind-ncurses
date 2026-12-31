@@ -130,6 +130,37 @@ class CompatibilityTests(unittest.TestCase):
         rpc.raw_transaction(self.node, 'tx', 230200, 'block', verbose=True)
         self.node.getrawtransaction.assert_called_with('tx', 1, 'block')
 
+    def test_transaction_reuses_height_only_for_the_matching_block(self):
+        data = dict(txid='tx', size=100, vin=[{'coinbase': '00'}], vout=[],
+                    blockhash='mined', confirmations=2)
+        request = dict(txid='tx', blockhash='mined', blockheight=41)
+        self.node.getrawtransaction.return_value = dict(data)
+        self.assertEqual(rpc.transaction(self.node, request, 320100)['blockheight'], 41)
+        self.node.getrawtransaction.return_value = dict(data, height=42)
+        self.assertEqual(rpc.transaction(self.node, {'txid': 'tx'}, 0)['blockheight'], 42)
+        self.node.getrawtransaction.return_value = dict(data, confirmations=0)
+        self.assertNotIn('blockheight', rpc.transaction(self.node, request, 320100))
+        self.node.getblockheader.assert_not_called()
+
+        self.node.getrawtransaction.return_value = dict(data, blockhash='replacement')
+        self.node.getblockheader.return_value = {'height': 43}
+        self.assertEqual(rpc.transaction(self.node, request, 0)['blockheight'], 43)
+        self.node.getblockheader.assert_called_once_with('replacement')
+
+    def test_unavailable_header_does_not_hide_transaction(self):
+        self.node.getrawtransaction.return_value = dict(txid='tx', size=100, vin=[{'coinbase': '00'}],
+                                                        vout=[], blockhash='block', confirmations=3)
+        self.node.getblockheader.side_effect = JSONRPCException(dict(code=-32601, message='unsupported'))
+        rpc.handle_request(self.node, self.out, {'txid': 'tx'}, 0, 100)
+        state = dict(interface.init_state(), mininginfo={'blocks': 100})
+        process.txid(self.out.get_nowait(), state, None, None)
+        self.assertEqual(state['tx']['blockheight'], 98)
+        # A new tip between the mining info poll and transaction lookup can
+        # make the fallback stale. The block fetched by hash settles the height.
+        process.getblock(dict(getblock=dict(height=99, hash='block', queried=True), focus_txid='tx'),
+                         state, None)
+        self.assertEqual(state['tx']['blockheight'], 99)
+
     def test_wallet_entry_without_address_and_modern_scripts(self):
         state = interface.init_state()
         entry = dict(txid='test', time=1, category='send', confirmations=1, amount=0)

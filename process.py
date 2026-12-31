@@ -157,19 +157,37 @@ def rpc_error(s, state, window, rpc_queue):
         state['blocks']['loaded'] = 1
     resize(s, state, window, rpc_queue)
 
+def select_block(state, height, focus_txid=None):
+    blocks = state['blocks']
+    cursor = 0
+    if focus_txid is not None:
+        try:
+            cursor = blocks[str(height)]['tx'].index(focus_txid)
+        except ValueError:
+            state['rpc_error'] = 'Transaction not found in this block.'
+    rows = state['y'] - 7  # Block header, transaction heading and footer.
+    blocks.update(browse_height=height, cursor=cursor, offset=max(0, cursor - rows // 2))
+
+
 def getblock(s, state, window, rpc_queue=None):
     height = s['getblock']['height']
     queried = s['getblock'].pop('queried', False)
+    focus = s.get('focus_txid')
+    blocks = state['blocks']
+    blocks[str(height)] = s['getblock']
+    if queried == 'getblockhash' and not focus and blocks.get('browse_height', height) != height:
+        # A later jump superseded this height lookup. Only cache its result.
+        return
     if queried:
         state.get('loading', {}).pop('block', None)
-        state['blocks'].setdefault('browse_height', height)
-    state['blocks'][str(height)] = s['getblock']
-    if state['mode'] == "block":
+        blocks.setdefault('browse_height', height)
+    if focus and state.get('tx', {}).get('blockhash') == s['getblock']['hash']:
+        # Replace a fallback height if the node could not provide the header.
+        state['tx']['blockheight'] = height
+    if state['mode'] == 'block':
         if queried:
-            state['blocks']['browse_height'] = height
-            state['blocks']['offset'] = 0
-            state['blocks']['cursor'] = 0
-        if state['blocks'].get('browse_height') == height:
+            select_block(state, height, focus)
+        if blocks.get('browse_height') == height:
             block.draw_window(state, window, rpc_queue)
 
 def getrawmempool(s, state, window, rpc_queue = None):
@@ -594,6 +612,16 @@ def txid(s, state, window, rpc_queue):
     blockhash = s.get('blockhash') or navigation.get('blockhash')
     if blockhash:
         state['tx']['blockhash'] = blockhash
+    if s.get('confirmations', 0) > 0:
+        height = s.get('blockheight', s.get('height'))
+        if height is None and blockhash:
+            height = next((int(key) for key, data in state['blocks'].items()
+                           if key.isdigit() and data.get('hash') == blockhash), None)
+        if height is None and 'mininginfo' in state:
+            # Last resort for nodes without getblockheader.
+            height = state['mininginfo']['blocks'] - s['confirmations'] + 1
+        if height is not None and height >= 0:
+            state['tx']['blockheight'] = height
 
     if state['mode'] == 'tx':
         state['show_results'] = False

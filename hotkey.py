@@ -99,6 +99,34 @@ def key_m(state, window, rpc_queue):
 def key_f(state, window, rpc_queue):
     change_mode(state, window, 'forks', rpc_queue, refresh=True)
 
+def key_shift_b(state, window, rpc_queue):
+    if state['mode'] == 'tx' and state.get('pending_txid'):
+        return
+    detail = state.get('tx')
+    if state['mode'] != 'tx' or tx_search.visible(state) or not detail:
+        change_mode(state, window, 'block', rpc_queue)
+        return
+    if not tx.can_open_block(detail):
+        state['tx_notice'] = 'No block available for this transaction.'
+        footer.draw_window(state, rpc_queue)
+        return
+
+    height, blockhash = detail.get('blockheight'), detail.get('blockhash')
+    cached = state['blocks'].get(str(height))
+    if cached and (not blockhash or cached['hash'] == blockhash):
+        state.get('loading', {}).pop('block', None)
+        process.select_block(state, height, detail['txid'])
+    else:
+        if state.get('online') is False:
+            return
+        # Mark the exact request as pending before change_mode can load the tip.
+        method = 'getblock' if blockhash else 'getblockhash'
+        state.setdefault('loading', {})['block'] = method
+        state['blocks']['loaded'] = 0
+        rpc_queue.put({method: blockhash or height, 'focus_txid': detail['txid']})
+    change_mode(state, window, 'block', rpc_queue)
+
+
 def _transaction_list(state):
     if tx_search.visible(state):
         search = state['address_search']
@@ -107,6 +135,8 @@ def _transaction_list(state):
         pool = state.get('mempool', {})
         return pool, pool.get('transactions'), mempool.draw_transactions
     blocks = state['blocks']
+    if 'block' in state.get('loading', {}):
+        return blocks, None, block.draw_transactions
     current = blocks.get(str(blocks.get('browse_height')), {})
     return blocks, current.get('tx'), block.draw_transactions
 
@@ -184,17 +214,10 @@ def key_s(state, window, rpc_queue):
             wallet.draw_window(state, window, rpc_queue)
 
 def go_to_latest_block(state, window, rpc_queue):
-    if state['mode'] == "block":
-        if 'mininginfo' in state:
-            if str(state['mininginfo']['blocks']) not in state['blocks']:
-                s = {'getblockhash': state['mininginfo']['blocks']}
-                rpc_queue.put(s)
-                footer.draw_window(state, rpc_queue)
-            else:
-                state['blocks']['browse_height'] = state['mininginfo']['blocks']
-                state['blocks']['cursor'] = 0
-                state['blocks']['offset'] = 0
-                block.draw_window(state, window, rpc_queue)
+    if state['mode'] == 'block' and 'mininginfo' in state:
+        state['blocks'].update(browse_height=state['mininginfo']['blocks'], cursor=0, offset=0)
+        state.get('loading', {}).pop('block', None)
+        change_mode(state, window, 'block', rpc_queue)
 
 def key_escape(state, window, rpc_queue):
     if state['mode'] != 'tx':
@@ -325,8 +348,10 @@ def load_transaction(state, window, rpc_queue):
         if search['rows'] and not search.get('opening'):
             row = search['rows'][search['cursor']]
             search['opening'] = row['txid']
-            rpc_queue.put({'txid': row['txid'], 'blockhash': row['blockhash'],
-                           'search_id': search['id']})
+            request = {'txid': row['txid'], 'blockhash': row['blockhash'], 'search_id': search['id']}
+            if row.get('height') is not None:
+                request['blockheight'] = row['height']
+            rpc_queue.put(request)
             tx_search.draw(state)
         return
     if state['mode'] == 'tx':
@@ -362,6 +387,8 @@ def load_transaction(state, window, rpc_queue):
             return
         entry = data['transactions'][data['cursor']]
         request = {'txid': entry['txid'], 'blockhash': entry.get('blockhash')}
+        if entry.get('blockheight') is not None:
+            request['blockheight'] = entry['blockheight']
     elif state['mode'] in ('block', 'mempool'):
         listing, txids, _ = _transaction_list(state)
         if not txids:
@@ -371,6 +398,7 @@ def load_transaction(state, window, rpc_queue):
             if not listing.get('browse_height'):  # Block zero is not indexed.
                 return
             request['blockhash'] = listing[str(listing['browse_height'])]['hash']
+            request['blockheight'] = listing['browse_height']
     else:
         return
 
@@ -388,7 +416,8 @@ def toggle_verbose_mode(state, window, rpc_queue):
                     state['tx']['loaded'] = 0
 
                     s = {'txid': state['tx']['txid'], 'notrack': 1,
-                         'verbose': not state['tx']['verbose'], 'blockhash': state['tx'].get('blockhash')}
+                         'verbose': not state['tx']['verbose'], 'blockhash': state['tx'].get('blockhash'),
+                         'blockheight': state['tx'].get('blockheight')}
 
                     tx.request(state, rpc_queue, s)
                     footer.draw_window(state, rpc_queue)
@@ -462,6 +491,7 @@ keymap = {
 
     ord('g'): key_g,
     ord('G'): partial(key_g, shift=True),
+    ord('B'): key_shift_b,
 
     ord('f'): key_f,
     ord('F'): key_f,
@@ -487,7 +517,6 @@ modemap = {
     ord('H'): 'home',
 
     ord('b'): 'block',
-    ord('B'): 'block',
 
     ord('t'): 'tx',
     ord('T'): 'tx',

@@ -40,17 +40,20 @@ def init(interface_queue, cfg, timeout=500):
     return AuthServiceProxy(url, None, timeout)
 
 
-def getblock(rpchandle, interface_queue, block_to_get, queried=False, new=False):
+def getblock(rpchandle, interface_queue, block_to_get, queried=False, new=False, focus_txid=None):
     if len(str(block_to_get)) < 9 and str(block_to_get).isdigit():
         blockhash = rpchandle.getblockhash(int(block_to_get))
     else:
         blockhash = block_to_get
     block = rpchandle.getblock(blockhash)
     if queried:
-        block['queried'] = 1
+        block['queried'] = queried
     if new:
         block['new'] = True
-    interface_queue.put({'getblock': block})
+    event = {'getblock': block}
+    if focus_txid is not None:
+        event['focus_txid'] = focus_txid
+    interface_queue.put(event)
     return block
 
 
@@ -130,6 +133,20 @@ def transaction(rpc, request, core_version):
     tx = raw_transaction(rpc, request['txid'], core_version, request.get('blockhash'), verbose)
     if 'size' not in tx:
         tx['size'] = len(tx['hex']) // 2
+
+    # Some nodes return only the block hash. Use the height of that exact
+    # block, even if the chain tip changes while the transaction is loading.
+    blockhash = tx.get('blockhash') or request.get('blockhash')
+    if blockhash and tx.get('confirmations', 0) > 0 and tx.get('blockheight') is None:
+        height = tx.get('height')
+        if height is None and blockhash == request.get('blockhash'):
+            height = request.get('blockheight')
+        if height is None:
+            header = _optional(rpc.getblockheader, blockhash)
+            if isinstance(header, dict):
+                height = header.get('height')
+        if height is not None:
+            tx['blockheight'] = height
 
     if 'coinbase' in tx['vin'][0]:
         tx['total_inputs'] = 'coinbase'
@@ -356,9 +373,10 @@ def handle_request(rpc, interface_queue, s, core_version, blockcount, wallet_cac
             return
         interface_queue.put({'consolecommand': command, 'consoleresponse': result})
     elif 'getbestblockhash' in s:
-        getblock(rpc, interface_queue, rpc.getbestblockhash(), queried=True)
+        getblock(rpc, interface_queue, rpc.getbestblockhash(), queried='getbestblockhash')
     elif 'getblockhash' in s or 'getblock' in s:
-        getblock(rpc, interface_queue, s.get('getblockhash', s.get('getblock')), queried=True)
+        method = 'getblockhash' if 'getblockhash' in s else 'getblock'
+        getblock(rpc, interface_queue, s[method], queried=method, focus_txid=s.get('focus_txid'))
     elif 'txid' in s:
         try:
             tx = transaction(rpc, s, core_version)
@@ -400,7 +418,7 @@ def handle_request(rpc, interface_queue, s, core_version, blockcount, wallet_cac
     elif 'findblockbytimestamp' in s:
         block_to_try = 0
         for _ in range(15):
-            block = getblock(rpc, interface_queue, block_to_try, queried=True)
+            block = getblock(rpc, interface_queue, block_to_try, queried='findblockbytimestamp')
             delta = s['findblockbytimestamp'] - block['time']
             if abs(delta) <= 3600:
                 break

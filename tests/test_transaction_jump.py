@@ -72,6 +72,7 @@ class TransactionJumpTests(unittest.TestCase):
                 request = {'txid': self.ids[1233]}
                 if mode == 'block':
                     request['blockhash'] = 'block42'
+                    request['blockheight'] = 42
                 self.assertEqual(self.out.get_nowait(), request)
 
     def test_first_last_and_arrow_navigation_after_jump(self):
@@ -372,6 +373,141 @@ class TransactionJumpTests(unittest.TestCase):
                           for i in range(10)])
         process.txid(data, self.state, self.screen, self.out)
         return data
+
+    def test_active_input_and_output_hints_on_tab(self):
+        self.detail()
+        active = '(Up/Dn, PgUp/PgDn, Home/End, g: row, Enter: view)'
+        inactive = '(Tab: switch to)'
+        for inputs, outputs in ((active, inactive), (inactive, active)):
+            for top, hint in ((3, inputs), (6, outputs)):
+                header = self.windows[top].addstr
+                header.assert_any_call(0, g.x - len(hint) - 1, hint, ANY)
+                self.assertLess(1 + len(header.call_args_list[0].args[2]), g.x - len(hint) - 1)
+            self.press('\t')
+
+    def test_block_status_and_shortcuts_fit_after_resize_with_history_and_fee(self):
+        data = self.detail()
+        data.update(txid=self.ids[1], time=100, size=147360, blockhash='mined', blockheight=1234567,
+                    confirmations=1000000, total_inputs=Decimal('12345678.00001'),
+                    vout=[dict(n=0, value=12345678, scriptPubKey=dict(address='test'))])
+        process.txid(data, self.state, self.screen, self.out)
+        for width in range(79, 131):
+            with self.subTest(width=width):
+                self.state['x'] = g.x = width
+                process.resize({}, self.state, self.screen, self.out)
+                lines = [[], [], []]
+                for write in self.windows[0].addstr.call_args_list:
+                    row, col, text = write.args[:3]
+                    lines[row].append((col, text))
+                self.assertTrue(lines[2][0][1].endswith(' / 1,000,000 conf / Block 1,234,567'))
+                self.assertIn('12345678.00000000 BTC + 0.00001000 BTC fee', lines[1][0][1])
+                for line in lines[1:]:
+                    if len(line) > 1:
+                        (start, left), (right, hint) = line
+                        self.assertLess(start + len(left), right)
+                        self.assertEqual(right + len(hint), width - 1)
+                        self.assertRegex(hint, r'^\([\w+/]+: \w+(, [\w+/]+: \w+)*\)$')
+                if width == 130:
+                    self.assertEqual(lines[1][1][1], '(J: back, Esc: block)')
+                    self.assertEqual(lines[2][1][1],
+                                     '(V: verbose, Shift+G: find, Shift+B: block)')
+                else:
+                    hints = ' '.join(text for line in lines[1:] for _, text in line[1:])
+                    for hint in ('V: verbose', 'Shift+G: find', 'Shift+B: block', 'J', 'Esc'):
+                        self.assertIn(hint, hints)
+
+    def test_long_counts_leave_space_for_parenthesized_shortcuts_at_minimum_width(self):
+        data = self.detail()
+        data.update(txid=self.ids[1], time=100, blockheight=12345678, confirmations=22221000,
+                    total_inputs=19000000, vout=[dict(n=0, value=10000000, scriptPubKey={})])
+        process.txid(data, self.state, self.screen, self.out)
+        header = self.windows[0]
+        header.addstr.assert_any_call(2, 1, '22221000 conf / Block 12345678', ANY)
+        hint = '(V: verbose, Shift+G: find, Shift+B: block)'
+        header.addstr.assert_any_call(2, g.x - len(hint) - 1, hint, ANY)
+
+    def test_shift_b_fetches_exact_block_and_selects_tx_then_reuses_cache(self):
+        self.state.update(mode='tx', mininginfo={'blocks': 100})
+        node, events = Mock(), Queue()
+        node.getrawtransaction.return_value = dict(txid=self.ids[1233], size=123, confirmations=8,
+                                                    blockhash='other', vin=[dict(coinbase='00')], vout=[])
+        node.getblockheader.return_value = {'height': 42}
+        node.getblock.return_value = dict(self.state['blocks']['42'], hash='other', height=42)
+        self.press('G', self.ids[1233] + '\n')
+        rpc.handle_request(node, events, self.out.get_nowait(), 320100, 100)
+        process.queue(self.state, self.screen, events, self.out)
+        node.getblockheader.assert_called_once_with('other')
+        self.assertEqual(self.state['tx']['blockheight'], 42)
+        self.press('B')
+        self.assertEqual(self.state['mode'], 'block')
+        self.press('\n')  # The old block is not selectable while the new one loads.
+        rpc.handle_request(node, events, self.out.get_nowait(), 320100, 100)
+        process.queue(self.state, self.screen, events, self.out)
+        node.getblock.assert_called_once_with('other')
+        node.getblockhash.assert_not_called()
+        self.assert_selected(1234)
+        self.press(curses.KEY_HOME)
+        self.press('t')
+        self.press('b')
+        self.assert_selected(1)
+        self.press('t')
+        self.press('B')
+        self.assert_selected(1234)
+        self.assertTrue(self.out.empty())
+
+    def test_shift_b_keeps_marker_when_previous_block_finishes_loading(self):
+        self.state['mode'] = 'tx'
+        data = dict(txid=self.ids[-1], size=123, confirmations=8, blockhash='block42',
+                    blockheight=42, vin=[], vout=[])
+        process.txid(data, self.state, self.screen, self.out)
+        self.state['blocks']['browse_height'] = 41
+        self.press('b')
+        previous = self.out.get_nowait()
+        self.press('t')
+        self.press('B')
+        self.assert_selected(len(self.ids))
+
+        node, events = Mock(), Queue()
+        node.getblock.return_value = dict(self.state['blocks']['42'], hash='block41', height=41,
+                                          tx=self.ids[:2])
+        rpc.handle_request(node, events, previous, 320100, 49)
+        process.queue(self.state, self.screen, events, self.out)
+        self.assertEqual(self.state['blocks']['browse_height'], 42)
+        self.assert_selected(len(self.ids))
+        self.press('\n')
+        self.assertEqual(self.out.get_nowait()['txid'], self.ids[-1])
+
+    def test_latest_block_after_shift_b_selects_first_transaction(self):
+        self.state.update(mode='tx', mininginfo={'blocks': 43})
+        process.txid(dict(txid=self.ids[20], size=123, confirmations=2, blockhash='block42',
+                          blockheight=42, vin=[], vout=[]), self.state, self.screen, self.out)
+        self.press('B')
+        self.assert_selected(21)
+        self.press('L')
+        node, events = Mock(), Queue()
+        node.getblock.return_value = dict(self.state['blocks']['42'], hash='block43', height=43)
+        rpc.handle_request(node, events, self.out.get_nowait(), 320100, 43)
+        process.queue(self.state, self.screen, events, self.out)
+        node.getblockhash.assert_called_once_with(43)
+        self.assertEqual(self.state['blocks']['browse_height'], 43)
+        self.assert_selected(1)
+
+    def test_unconfirmed_transactions_stay_in_details_on_shift_b(self):
+        self.state.update(mode='tx', tx_origin='mempool')
+        data = dict(txid=self.ids[1], size=234, vin=[], vout=[])
+        for fields, expected in (({}, 'unconfirmed / mempool'),
+                                 (dict(confirmations=0, blockhash='block42'), '0 conf / mempool')):
+            with self.subTest(fields=fields):
+                process.txid(dict(data, **fields), self.state, self.screen, self.out)
+                header = self.windows[0]
+                header.addstr.assert_any_call(2, 1, expected, ANY)
+                hint = '(V: verbose, Shift+G: find)'
+                header.addstr.assert_any_call(2, g.x - len(hint) - 1, hint, ANY)
+                self.assertFalse(any('Shift+B' in call.args[2] for call in header.addstr.call_args_list))
+                self.press('B')
+                self.assertEqual(self.state['mode'], 'tx')
+                self.assertIn('No block', self.state['tx_notice'])
+                self.assertTrue(self.out.empty())
 
     def test_select_outputs_by_row_and_keep_logical_selection_across_wraps(self):
         self.detail()

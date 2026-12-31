@@ -14,7 +14,7 @@ def draw_header(editing=False, private=False):
     if private:
         hint = "Private input  (Enter: accept, Esc: cancel command)"
     elif editing:
-        hint = "Tab complete/cycle   Ins >/=   Ctrl+Left/Right by word   Up/Down history   Esc"
+        hint = "(Tab: complete/cycle, Ins: >/=, Ctrl+Left/Right: by word, Up/Down: history, Esc)"
     else:
         hint = "(G: enter command, E: erase output)"
     g.addstr_rjust(win_header, 0, hint, curses.A_BOLD + curses.color_pair(5), 1)

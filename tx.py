@@ -121,11 +121,13 @@ def _pane_header(win, detail, name, cursor, count):
     if name == 'outputs' and count:
         label += ' vout:{}'.format(detail['outputs'][cursor]['n'])
     if active:
-        hint = '(Up/Dn PgUp/PgDn Home/End g:row Enter:view)'
+        hint = '(Up/Dn, PgUp/PgDn, Home/End, g: row, Enter: view)'
     else:
         hint = '(Tab: switch to)'
     if len(label) + len(hint) + 3 > g.x:
         label = label.split(' vout:')[0]
+    if len(label) + len(hint) + 3 > g.x:
+        label = label.replace(',', '')
     win.addstr(0, 1, label, style)
     g.addstr_rjust(win, 0, hint, style, 1)
 
@@ -170,6 +172,79 @@ def _address_hint(state):
     return ' or a Bitcoin Cash address' if g.coinmode == 'BCH' else ' or a Bitcoin address'
 
 
+def can_open_block(detail):
+    return (detail.get('confirmations', 0) > 0 and
+            (detail.get('blockheight') is not None or bool(detail.get('blockhash'))))
+
+
+def _transaction_status(detail):
+    confirmations = detail.get('confirmations')
+    if confirmations is None:
+        return 'unconfirmed / mempool'
+    location = 'mempool'
+    if confirmations > 0:
+        height = detail.get('blockheight')
+        location = 'Block {:,d}'.format(height) if height is not None else 'Block ?'
+    return '{:,d} conf / {}'.format(confirmations, location)
+
+
+def _summary_hints(detail, navigation, room):
+    def group(hints):
+        return '(' + ', '.join(hints) + ')' if hints else ''
+
+    # Move whole shortcuts to line two, keeping the block jump beside the block.
+    upper, lower = [], ['V: verbose', 'Shift+G: find']
+    if can_open_block(detail):
+        lower.append('Shift+B: block')
+    while lower and len(group(lower)) > room:
+        upper.append(lower.pop(0))
+    if not upper:
+        return group(navigation), group(lower)
+    for hint in navigation:
+        if len(group(lower + [hint])) <= room:
+            lower.append(hint)
+        else:
+            upper.append(hint)
+    return group(upper), group(lower)
+
+
+def _draw_summary(win, state, amount, back):
+    detail = state['tx']
+    status = _transaction_status(detail)
+    full = dated = status
+    if 'time' in detail:
+        stamp = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(detail['time']))
+        full = stamp + ' / ' + status
+        dated = stamp[:10] + ' / ' + status
+    navigation = []
+    if len(state.get('txid_history', [])) > 1:
+        navigation.append('J: back')
+    if back:
+        navigation.append('Esc: ' + back)
+    compact = ['J/Esc: back'] if len(navigation) == 2 else navigation
+
+    # Reserve both margins and a column between data and shortcuts. Shorten
+    # the timestamp only if long amounts and return hints cannot coexist.
+    width = g.x - 3
+    nbytes = detail['size']
+    sizes = ('{} bytes ({:.2f} KB)'.format(nbytes, nbytes / 1024),
+             '{} bytes'.format(nbytes), '{} B'.format(nbytes))
+    for line, hints in ((full, navigation), (full, compact), (dated, compact),
+                        (status, compact), (status.replace(',', ''), compact)):
+        upper, lower = _summary_hints(detail, hints, width - len(line))
+        space = width - len(upper)
+        if len(sizes[-1]) + 1 + len(amount) <= space:
+            break
+    size = next(label for label in sizes if len(label) + 1 + len(amount) <= space)
+    # Align the amount with the end of the txid when space permits.
+    summary = size + ' ' + amount.rjust(min(70, space) - len(size) - 1)
+    win.addstr(1, 1, summary, curses.A_BOLD)
+    if upper:
+        g.addstr_rjust(win, 1, upper, curses.A_BOLD, 1)
+    win.addstr(2, 1, line, curses.A_BOLD)
+    g.addstr_rjust(win, 2, lower, curses.A_BOLD, 1)
+
+
 def draw_window(state, window, rpc_queue):
     # TODO: add transaction locktime, add sequence to inputs
     window.clear()
@@ -186,8 +261,8 @@ def draw_window(state, window, rpc_queue):
         unit = g.coin_unit_test
     if 'tx' in state:
         win_header.addstr(0, 1, "txid: " + state['tx']['txid'], curses.A_BOLD)
-        win_header.addstr(1, 1, str(state['tx']['size']) + " bytes (" + "{:.2f}".format(float(state['tx']['size'])/1024.0) + " KB)       ", curses.A_BOLD)
 
+        output_string = ''
         if 'total_outputs' in state['tx']:
             output_string = "%.8f" % state['tx']['total_outputs'] + " " + unit
             if 'total_inputs' in state['tx']:
@@ -205,23 +280,7 @@ def draw_window(state, window, rpc_queue):
                     output_string += " + " + "%.8f" % fee + " " + unit + " fee"
             else:
                 output_string += " + unknown fee"
-            win_header.addstr(1, 26, output_string.rjust(45), curses.A_BOLD)
-
-        if 'time' in state['tx']:
-            output_string = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(state['tx']['time']))
-        else:
-            output_string = ""
-        if 'confirmations' in state['tx']:
-            output_string += ("" if not len(output_string) else " / ") + "{:,d}".format(int(state['tx']['confirmations'])) + " conf"
-        else:
-            output_string += ("" if not len(output_string) else " / ") + "unconfirmed"
-        hint = 'V:verbose Shift+G:find'
-        if len(state.get('txid_history', [])) > 1:
-            hint += ' J:back'
-        if back:
-            hint += ' Esc:' + back
-        win_header.addstr(2, 1, output_string[:g.x - len(hint) - 3], curses.A_BOLD)
-        g.addstr_rjust(win_header, 2, hint, curses.A_BOLD, 1)
+        _draw_summary(win_header, state, output_string, back)
 
         draw_inputs(state)
         draw_outputs(state)
