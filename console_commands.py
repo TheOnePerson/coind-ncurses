@@ -74,10 +74,52 @@ _MAX_ARGS = {
 }
 _PROMPT = re.compile(r'\(\$([A-Za-z_][A-Za-z0-9_]*)\)')
 _FIELD = re.compile(r'''\s*("(?:[^"\\]|\\.)*"|'[^']*'|[^\s'"]\S*)(?=\s|$)''')
-# Only decode containers where the RPC expects them. Labels and passphrases
-# can themselves look like JSON and must remain literal strings.
-_JSON_ARGS = {('sendall', 0): list, ('sendall', 4): dict}
+# Check required types and keep objects next to arrays in the same argument
+# positions, even when an object contains spaces.
+_JSON_ARGS = {
+    ('listunspent', 2): list, ('listunspent', 4): dict,
+    ('sendall', 0): list, ('sendall', 4): dict,
+    ('sendmany', 1): dict, ('sendmany', 4): list,
+    ('createrawtransaction', 0): list, ('createrawtransaction', 1): (list, dict),
+    ('signrawtransactionwithkey', 1): list, ('signrawtransaction', 2): list,
+    ('importmulti', 0): list, ('importmulti', 1): dict, ('importdescriptors', 0): list,
+}
+# Labels, comments and messages can themselves look like arrays.
+_TEXT_ARGS = {
+    'getnewaddress': (0,), 'getaddressesbylabel': (0,), 'setlabel': (1,),
+    'importaddress': (1,), 'importpubkey': (1,), 'importprivkey': (1,),
+    'addmultisigaddress': (2,), 'sendtoaddress': (2, 3), 'sendmany': (0, 3),
+    'signmessage': (1,), 'signmessagewithprivkey': (1,), 'verifymessage': (2,),
+}
 _JSON = json.JSONDecoder(parse_float=decimal.Decimal)
+_JSON_STRING = re.compile(r'''(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')''')
+
+
+def _json_string(match):
+    """Convert single-quoted strings without touching apostrophes in JSON strings."""
+    token = match.group()
+    if token.startswith('"'):
+        return token
+    return '"' + token[1:-1].replace("\\'", "'").replace('"', '\\"') + '"'
+
+
+def _read_container(method, index, text, start=0):
+    """Read one JSON argument, including arrays for unknown fork-specific RPCs."""
+    expected = _JSON_ARGS.get((method, index))
+    if expected is None:
+        if (not text.startswith('[', start) or index in _TEXT_ARGS.get(method, ())
+                or index in _PRIVATE_ARGS.get(method, {})):
+            return None, start
+    try:
+        parsed, end = _JSON.raw_decode(text, start)
+    except json.JSONDecodeError:
+        # A leading bracket alone (e.g. [::1]:8333) need not mean an array.
+        if expected:
+            raise
+        return None, start
+    if expected and not isinstance(parsed, expected):
+        raise ValueError('Unexpected JSON type for RPC argument')
+    return parsed, end
 
 
 def _fields(line):
@@ -91,13 +133,15 @@ def _fields(line):
             raise ValueError('Unmatched quotes')
         token = match.group(1)
         pos = match.end()
-        if fields and (fields[0], len(fields) - 1) in _JSON_ARGS and token[0] in '[{':
+        if fields and token[0] in '[{':
             # An unquoted array or object may span several whitespace-separated words.
             start = match.start(1)
-            _, pos = _JSON.raw_decode(line, start)
-            if pos < len(line) and not line[pos].isspace():
-                raise ValueError('Expected a space after the JSON argument')
-            token = line[start:pos]
+            parsed, end = _read_container(fields[0].lower(), len(fields) - 1, line, start)
+            if parsed is not None:
+                if end < len(line) and not line[end].isspace():
+                    raise ValueError('Expected a space after the JSON argument')
+                token = line[start:end]
+                pos = end
         fields.append(token)
     if not fields or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_.-]*', fields[0]):
         raise ValueError('Invalid RPC command name')
@@ -149,21 +193,27 @@ def prepare_request(line, ask=None):
 
 
 def rpc_arguments(command, secrets):
-    """Prompt values are literal strings. Never reparse or infer their type."""
+    """Only decode private input when the RPC explicitly takes an array."""
     method, args = _fields(command)
+    name = method.lower()
     for index, value in enumerate(args):
-        if index in secrets:
+        if index in secrets and _JSON_ARGS.get((name, index)) is not list:
             args[index] = secrets[index]
-        elif method == 'sendall' and index > 0 and value == 'null':
+            continue
+        if value == 'null' and ((name == 'sendall' and index > 0) or name == 'listunspent'):
             args[index] = None
-        elif (method, index) in _JSON_ARGS:
-            # Accept both native JSON and bitcoin-cli's single-quoted form.
-            parsed = _JSON.decode(_unquote(value))
-            if not isinstance(parsed, _JSON_ARGS[method, index]):
-                raise ValueError('Unexpected JSON type for RPC argument')
+            continue
+        text = secrets[index] if index in secrets else _unquote(value)
+        source = text.strip()
+        if source.startswith(('[', '{')) and "'" in source:
+            source = _JSON_STRING.sub(_json_string, source)
+        parsed, end = _read_container(name, index, source)
+        if parsed is not None:
+            if end != len(source):
+                raise ValueError('Unexpected text after the JSON argument')
             args[index] = parsed
         elif value[0] in ('"', "'"):
-            args[index] = _unquote(value)
+            args[index] = text
         elif value.isdigit():
             args[index] = int(value)
         elif value.lower() in ('true', 'false'):

@@ -198,6 +198,15 @@ def update(rpc, interface_queue, core_version, previous_height, wallet_enabled):
     return height
 
 
+def _echoes_private_input(encoded, value):
+    # A node can echo just one key or descriptor from a private array.
+    if isinstance(value, dict):
+        return any(_echoes_private_input(encoded, item) for item in value.values())
+    if isinstance(value, list):
+        return any(_echoes_private_input(encoded, item) for item in value)
+    return isinstance(value, str) and value and json.dumps(value)[1:-1] in encoded
+
+
 def console_command(rpc, command, secrets=None):
     if secrets is None:
         request = prepare_request(command)
@@ -215,7 +224,7 @@ def console_command(rpc, command, secrets=None):
     if secrets and result is not None:
         # A daemon may echo an argument, including in a nested JSON result.
         encoded = json.dumps(result, default=str)
-        if any(value and json.dumps(value)[1:-1] in encoded for value in secrets.values()):
+        if any(_echoes_private_input(encoded, arguments[index]) for index in secrets):
             return '[Response hidden because it contains private input]'
     return result
 

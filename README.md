@@ -1,6 +1,6 @@
-# coind-ncurses v0.7.0
+# coind-ncurses v0.7.2
 
-For everyone who does not want to manage the BTC/BCH/BSV/BTG/LTC deamon (aka 'bitcoind') by a bloated desktop application: a python ncurses front-end for the console. Uses the JSON-RPC API.
+For everyone who does not want to manage the BTC/BCH/LTC deamon (aka 'bitcoind') by a bloated desktop application: a python ncurses front-end for the console. Uses the JSON-RPC API.
 
 ![ScreenShot](/screenshots/coind_animated.gif)
 
@@ -26,9 +26,9 @@ For everyone who does not want to manage the BTC/BCH/BSV/BTG/LTC deamon (aka 'bi
 
 ## Additional features (of this version)
 
-* Capability to handle several coins / daemons: BTC, BCH, BSV, BTG and also LTC (use startup parameter -m for this)
+* Capability to handle several coins / daemons: BTC, BCH and also LTC (use startup parameter -m for this)
 * Slightly enhanced GUI: tables and texts are dynamically placed and spaced
-* Wallet support for setting transaction fees, viewing addresses and sending coins
+* Wallet support for inspecting addresses and sending coins
 * Wallet functionality can also be completely disabled (put 'disablewallet=1' in your bitcoin.conf)
 * Mempool monitor
 * Enhanced console functionality (auto-complete and build-in help)
@@ -145,6 +145,19 @@ Each field starts in insert mode. Long commands scroll horizontally and are
 submitted in full. Some terminals reserve Shift+Insert for paste and Ctrl+Insert
 for copy. The editor can only handle shortcuts forwarded by the terminal.
 
+### Arrays in console commands
+
+Use one of following formats to pass an array to an RPC:
+
+```
+listunspent 1 9999999 ["ADDRESS"]
+listunspent 1 9999999 '["ADDRESS"]'
+listunspent 1 9999999 "['ADDRESS']"
+```
+
+Use `[]` for an empty array or `["ADDRESS1", "ADDRESS2"]` for multiple addresses. 
+Spaces inside the array do not start a new argument.
+
 ### Private console arguments
 
 Use `($name)` as a whole argument to enter a value in a separate masked field.
@@ -155,8 +168,10 @@ For example, enter the following command and then type the passphrase at the
 walletpassphrase "($passphrase)" 120
 ```
 
-The prompt passes the entire value as one string, including spaces, quotes,
+For passphrases and other text, the prompt preserves spaces, quotes,
 backslashes and leading zeros. Do not add quotes around the value in the prompt.
+For private arrays such as the keys in `signrawtransactionwithkey`, enter
+the whole JSON array in the masked field, including the square brackets.
 **Esc** or an empty prompt cancels the entire command. Repeating a name within
 one command reuses the same value. Recalling a command with **Up** restores the
 template and asks again when you press **Enter**.

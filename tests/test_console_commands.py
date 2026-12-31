@@ -154,21 +154,81 @@ class ConsoleCommandTests(unittest.TestCase):
         self.assertEqual(history['rbuffer'], ['ok'])
 
     @patch('anycoinrpc.authproxy.httplib.HTTPConnection')
-    def test_sendall_serializes_one_recipient_as_an_array(self, connection):
+    def test_single_address_is_an_array_in_the_rpc_payload(self, connection):
         http = connection.return_value
         response = http.getresponse.return_value
         response.status = 200
-        response.read.return_value = b'{"error":null,"result":{}}'
+        response.read.return_value = b'{"error":null,"result":[]}'
         self.node = rpc.init(None, {'rpcuser': 'user', 'rpcpassword': 'test', 'rpcport': '8332'})
-        for recipients in ("""'["destination"]'""", '["destination"]', '[ "destination" ]'):
-            with self.subTest(recipients=recipients):
-                http.request.reset_mock()
-                command = 'sendall %s 6 "economical"' % recipients
+        address = 'bitcoincash:example'
+        for coin, template, destination, expected in (
+                ('BCH', 'listunspent 1 9999999 %s', address, [1, 9999999, [address]]),
+                ('BTC', 'sendall %s 6 "economical"', 'destination', [['destination'], 6, 'economical'])):
+            for form in ('["%s"]', """'["%s"]'""", '''"['%s']"''', '[ "%s" ]'):
+                command = template % (form % destination)
+                with self.subTest(command=command), patch.object(g, 'coinmode', coin):
+                    http.request.reset_mock()
+                    history = self.dispatch(prepare_request(command))
+                    http.request.assert_called_once()
+                    payload = json.loads(http.request.call_args.args[2])
+                    self.assertEqual(payload['method'], command.split()[0])
+                    self.assertEqual(payload['params'], expected)
+                    self.assertEqual(history['cbuffer'][-1], command)
+
+    def test_listunspent_keeps_addresses_and_trailing_arguments_separate(self):
+        for addresses, expected in (('[]', []), ('[ "a", "b" ]', ['a', 'b']),
+                                    ('''"['a', 'b']"''', ['a', 'b'])):
+            with self.subTest(addresses=addresses):
+                command = 'listunspent 0 100 %s false {"minimumAmount": 0.00000001}' % addresses
+                self.node.listunspent.reset_mock()
                 self.dispatch(prepare_request(command))
-                http.request.assert_called_once()
-                payload = json.loads(http.request.call_args.args[2])
-                self.assertEqual(payload['method'], 'sendall')
-                self.assertEqual(payload['params'], [['destination'], 6, 'economical'])
+                self.node.listunspent.assert_called_once_with(
+                    0, 100, expected, False, {'minimumAmount': Decimal('0.00000001')})
+
+    def test_multiple_array_parameters_preserve_nested_types_and_spaces(self):
+        command = '''createrawtransaction [{"txid": "abc", "vout": 1}] "[{'dest': 0.0123}]" 0 true'''
+        self.dispatch(prepare_request(command))
+        self.node.createrawtransaction.assert_called_once_with(
+            [{'txid': 'abc', 'vout': 1}], [{'dest': Decimal('0.0123')}], 0, True)
+
+    def test_fork_method_accepts_an_array_without_a_builtin_signature(self):
+        for array in (r'''["O'Brien", "a ] \"quote\"", [true, null, 0.01]]''',
+                      r'''"['O\'Brien', 'a ] \"quote\"', [true, null, 0.01]]"'''):
+            with self.subTest(array=array):
+                self.node.custommethod.reset_mock()
+                self.dispatch(prepare_request('custommethod 7 %s false' % array))
+                self.node.custommethod.assert_called_once_with(
+                    7, ["O'Brien", 'a ] "quote"', [True, None, Decimal('0.01')]], False)
+
+    def test_array_after_a_json_object_stays_in_position(self):
+        self.dispatch(prepare_request('sendmany "" {"dest": 0.01} 1 "" ["dest"]'))
+        self.node.sendmany.assert_called_once_with('', {'dest': Decimal('0.01')}, 1, '', ['dest'])
+
+    def test_bracketed_addresses_are_still_strings(self):
+        self.dispatch(prepare_request('addnode [::1]:8333 add'))
+        self.node.addnode.assert_called_once_with('[::1]:8333', 'add')
+
+    def test_private_arrays_are_hidden_even_when_one_element_is_echoed(self):
+        self.node.signrawtransactionwithkey.return_value = {'errors': ['invalid secret-two']}
+        command = 'signrawtransactionwithkey hex [ "secret-one", "secret-two" ] []'
+        history = self.dispatch(prepare_request(command))
+        self.node.signrawtransactionwithkey.assert_called_once_with('hex', ['secret-one', 'secret-two'], [])
+        self.assertEqual(history['cbuffer'], ['signrawtransactionwithkey hex "($privkeys)" []'])
+        self.assertNotIn('secret-', repr(history))
+        self.node.signrawtransactionwithkey.return_value = {'complete': True}
+        self.dispatch(prepare_request(history['cbuffer'][0], lambda _: '["secret-three"]'))
+        self.node.signrawtransactionwithkey.assert_called_with('hex', ['secret-three'], [])
+        self.assertEqual(history['rbuffer'][-1], {'complete': True})
+        self.assertNotIn('secret-', repr(history))
+
+    def test_private_array_of_objects_does_not_expose_nested_keys(self):
+        self.node.importmulti.return_value = [{'warning': 'invalid secret-key'}]
+        command = 'importmulti [{"keys": ["secret-key"], "timestamp": "now"}] {"rescan": false}'
+        history = self.dispatch(prepare_request(command))
+        self.node.importmulti.assert_called_once_with(
+            [{'keys': ['secret-key'], 'timestamp': 'now'}], {'rescan': False})
+        self.assertEqual(history['cbuffer'], ['importmulti "($requests)" {"rescan": false}'])
+        self.assertNotIn('secret-key', repr(history))
 
     def test_sendall_preview_keeps_null_fee_rate_and_options_object(self):
         self.node.sendall.return_value = {'psbt': 'test'}
@@ -179,14 +239,17 @@ class ConsoleCommandTests(unittest.TestCase):
                 self.dispatch(prepare_request(command))
                 self.node.sendall.assert_called_once_with(['destination'], 6, 'economical', None, {'psbt': True})
 
-    def test_sendall_rejects_malformed_json_before_rpc(self):
+    def test_rejects_malformed_json_before_rpc(self):
         for line in ('sendall [destination]', 'sendall {"destination": 1}',
                      'sendall ["destination"] 6 economical null {"psbt":}',
-                     'sendall ["destination"] 6 economical null []'):
+                     'sendall ["destination"] 6 economical null []',
+                     'listunspent 1 100 [address]', 'listunspent 1 100 ["a"]suffix',
+                     """listunspent 1 100 '["a",]'""", '''listunspent 1 100 "['a'] + ['b']"'''):
             with self.subTest(line=line):
                 with self.assertRaises(ValueError):
                     rpc.console_command(self.node, line)
         self.node.sendall.assert_not_called()
+        self.node.listunspent.assert_not_called()
 
     def test_json_looking_passphrases_and_labels_remain_text(self):
         self.node.walletpassphrase.return_value = None
