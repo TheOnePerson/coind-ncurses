@@ -5,6 +5,7 @@ import global_mod as g
 
 import monitor
 import peers
+import forks
 import process
 import hotkey
 import splash
@@ -68,6 +69,9 @@ def init_curses():
     curses.init_pair(3, curses.COLOR_RED, curses.COLOR_BLACK)
     curses.init_pair(4, curses.COLOR_MAGENTA, curses.COLOR_BLACK)
     curses.init_pair(5, curses.COLOR_YELLOW, curses.COLOR_BLACK)
+    # xterm 186 is a muted straw yellow. On basic terminals use non-bold yellow.
+    pale_yellow = 186 if curses.COLORS >= 256 else curses.COLOR_YELLOW
+    curses.init_pair(g.PALE_YELLOW_PAIR, pale_yellow, curses.COLOR_BLACK)
 
     window.timeout(50)
     window.keypad(1) # interpret arrow keys, etc
@@ -81,6 +85,7 @@ def init_state():
         'blocks': { 'cursor': 0, 'offset': 0 },
         'networkhashps': {},
         'peer_view': peers.PeerView(),
+        'fork_view': forks.ForkView(),
         'console': { 'cbuffer': [], 'rbuffer': [], 'offset': 0 },
         'x': -1,
         'y': -1,

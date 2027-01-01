@@ -104,7 +104,7 @@ class LogTests(unittest.TestCase):
         self.path.write_bytes(b'UpdateTip: new best=123\n[net] peer=3\n'
                               b'Warning: low disk\n[walletdb] ok\nERROR: fail\n')
         self.rows()
-        self.assertEqual([r[3] for r in self.reader.rows], [1, 2, 5, 4, 3])
+        self.assertEqual([r[3] for r in self.reader.rows], [1, 2, g.PALE_YELLOW_PAIR, 4, 3])
         self.reader.set_filter('warnings')
         self.assertEqual(self.rows(), ['Warning: low disk'])
         self.reader.search('DISK')
@@ -118,6 +118,19 @@ class LogTests(unittest.TestCase):
         self.assertEqual(len(self.rows()), 3)
         self.reader.set_filter('blocks')
         self.assertEqual(self.rows(), ['UpdateTip: new best=123'])
+
+    @patch('curses.color_pair', new=lambda color: color << 8)
+    def test_wrapped_log_warnings_use_pale_yellow_without_bold(self):
+        self.path.write_bytes(b'WARN ' + b'x' * 90 + b'\n')
+        rows = self.rows()
+        self.assertGreater(len(rows), 1)
+        win = Mock()
+        win.getmaxyx.return_value = (10, 79)
+        with patch.multiple(g, x=79, y=11):
+            hints = debug_view._log_hints(self.reader.width)
+            debug_view._draw_log(win, {}, self.reader, hints)
+        for y, row in enumerate(rows, 3 + len(hints)):
+            win.addstr.assert_any_call(y, 1, row, curses.color_pair(g.PALE_YELLOW_PAIR))
 
     def test_large_append_has_no_gap_and_jump_skips_whole_chunks(self):
         self.path.write_bytes(b'old\n')
@@ -373,7 +386,7 @@ class DiagnosticsTests(unittest.TestCase):
             style = curses.A_BOLD | curses.color_pair(5)
             expected = [(1, 1, 'Refresh: 5s', style)]
             if above or below:
-                hint = '(Up/Down  PgUp/PgDn  Home/End)'
+                hint = '(Up/Down, PgUp/PgDn, Home/End)'
                 expected.append((1, width - 1 - len(hint), hint, style))
             self.assertEqual([call.args for call in win.addstr.call_args_list if call.args[0] == 1],
                              expected)

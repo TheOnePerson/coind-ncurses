@@ -109,7 +109,7 @@ def _draw_status(win, state):
     _draw_header(win)
     _line(win, 1, 'Refresh: %ds' % _STATUS_REFRESH_SECONDS, 5, bold=True)
     if len(rows) > height:
-        _draw_hint(win, 1, '(Up/Down  PgUp/PgDn  Home/End)')
+        _draw_hint(win, 1, '(Up/Down, PgUp/PgDn, Home/End)')
     end = min(len(rows), top + height)
     for y, (text, color) in enumerate(rows[top:end], 2):
         _line(win, y, text, color, color == 2)
@@ -117,10 +117,10 @@ def _draw_status(win, state):
 
 
 def _log_hints(width, scanning=False):
-    navigation = 'Up/Down  PgUp/PgDn  Home:first  End:live  Space:pause/resume'
-    actions = '/:search  I:filter  G:line/time  R:refresh'
+    navigation = 'Up/Down, PgUp/PgDn, Home:first, End:live, Space:pause/resume'
+    actions = '/:search, I:filter, G:line/time, R:refresh'
     if scanning:
-        actions += '  Esc:cancel scan'
+        actions += ', Esc:cancel scan'
     combined = '(%s  %s)' % (navigation, actions)
     if len(combined) <= width:
         return (combined,)

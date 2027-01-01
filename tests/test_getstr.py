@@ -159,6 +159,20 @@ class LineEditingTests(unittest.TestCase):
         self.assertEqual(out.get_nowait(), {'consolecommand': 'gX' + command[1:] + ' 1'})
         self.assertEqual(state['console']['cbuffer'], [command])
 
+    def test_console_editing_hint_fits_with_margins(self):
+        for width in (79, 80, 81, 82, 130):
+            with self.subTest(width=width), patch.object(g, 'x', width):
+                self.window.reset_mock()
+                self.window.getmaxyx.return_value = (1, width)
+                console.draw_header(editing=True)
+                self.window.addstr.assert_called_once()
+                y, x, text, _ = self.window.addstr.call_args.args
+                self.assertEqual(y, 0)
+                self.assertGreaterEqual(x, 1)
+                self.assertEqual(x + len(text), width - 1)
+                for key in ('Tab', 'Ins', 'Ctrl+Left/Right', 'Up/Down', 'Esc'):
+                    self.assertIn(key, text)
+
     def test_escape_cancels_without_submitting(self):
         self.keys('getblock', 27, -1)
         out = Queue()

@@ -1,4 +1,4 @@
-# coind-ncurses v0.7.2
+# coind-ncurses v0.7.3
 
 For everyone who does not want to manage the BTC/BCH/LTC deamon (aka 'bitcoind') by a bloated desktop application: a python ncurses front-end for the console. Uses the JSON-RPC API.
 
@@ -21,13 +21,14 @@ For everyone who does not want to manage the BTC/BCH/LTC deamon (aka 'bitcoind')
 * Basic block explorer with fast seeking and no external database required
 * View transactions in blocks, trace back through their inputs and display scripts (best with -txindex)
 * View wallet transactions (txid, transaction value, cumulative balance)
-* View connected peers and chain tips
+* View connected peers
+* Inspect chain tips
 * Network bandwidth monitor
 
 ## Additional features (of this version)
 
 * Capability to handle several coins / daemons: BTC, BCH and also LTC (use startup parameter -m for this)
-* Slightly enhanced GUI: tables and texts are dynamically placed and spaced
+* Enhanced GUI: tables and texts are dynamically placed and spaced
 * Wallet support for inspecting addresses and sending coins
 * Wallet functionality can also be completely disabled (put 'disablewallet=1' in your bitcoin.conf)
 * Mempool monitor
@@ -78,6 +79,18 @@ When no block is loaded, **g** also opens the block search.
 **Block** and the wallet transaction list. In the wallet address list they
 scroll to the first and last address. Use **j** and **k** to move one block
 back or forward and **Shift+J** and **Shift+K** to move 1,000 blocks.
+
+## Inspecting chain tips
+
+Press **F** to open or refresh **Forks**. The default order puts the active
+chain first, followed by the other tips in descending height order. The fork
+point is the last block a branch shares with the active chain. You can press
+**Enter** to compare the selected branch with the active chain and inspect its
+block header.
+
+In the hash column, `[0*19]` represents 19 leading zeros. An ellipsis means 
+that only the end of those digits fits, as in `[0*19]...c1b1efbc`. The detail 
+view always shows the full tip hash.
 
 ## Searching by Bitcoin address
 

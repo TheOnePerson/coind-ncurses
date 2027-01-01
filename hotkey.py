@@ -269,13 +269,6 @@ def scroll_down(state, window, rpc_queue):
     elif state['mode'] == 'tx':
         tx.scroll(state, 1)
 
-    elif state['mode'] == "forks":
-        if 'chaintips' in state and 'chaintips_offset' in state:
-            window_height = state['y'] - 5
-            if state['chaintips_offset'] < (len(state['chaintips']) - window_height):
-                state['chaintips_offset'] += 1
-                forks.draw_tips(state)
-
     elif state['mode'] == "wallet":
         wallet.scroll(state, 1)
 
@@ -289,12 +282,6 @@ def scroll_up(state, window, rpc_queue):
         _move_transaction(state, -1)
     elif state['mode'] == 'tx':
         tx.scroll(state, -1)
-
-    elif state['mode'] == "forks":
-        if 'chaintips' in state and 'chaintips_offset' in state:
-            if state['chaintips_offset'] > 0:
-                state['chaintips_offset'] -= 1
-                forks.draw_tips(state)
 
     elif state['mode'] == "wallet":
         wallet.scroll(state, -1)
@@ -572,6 +559,8 @@ def check(state, window, rpc_queue):
     if state['mode'] == 'splash':
         return False
     if state['mode'] == 'peers' and peers.handle_key(key, state, window, rpc_queue):
+        return False
+    if state['mode'] == 'forks' and forks.handle_key(key, state, window, rpc_queue):
         return False
     if state.get('online') is False:
         # Keep cached lists scrollable, without launching RPC dialogs or searches.

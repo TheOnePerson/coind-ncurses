@@ -2,8 +2,9 @@
 
 from curses import A_NORMAL
 
-version = "v0.7.2"
+version = "v0.7.3"
 modes = ['home', 'wallet', 'peers', 'mempool', 'block', 'tx', 'console', 'net', 'forks', 'debug', 'quit']
+PALE_YELLOW_PAIR = 6
 
 # the following line just declares the default coinmode. Will be overwritten by main.py if user has provided another value as argument
 coinmode = None

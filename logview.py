@@ -8,12 +8,13 @@ import subprocess
 import time
 from collections import deque
 
+import global_mod as g
 from console import _wrap_line
 
 
 CHUNK = 65536
 MAX_LINE = 16384
-COLORS = {'error': 3, 'warning': 5, 'block': 1, 'net': 2, 'wallet': 4}
+COLORS = {'error': 3, 'warning': g.PALE_YELLOW_PAIR, 'block': 1, 'net': 2, 'wallet': 4}
 ALIASES = {'errors': 'error', 'warnings': 'warning', 'warn': 'warning',
            'blocks': 'block', 'new blocks': 'block', 'network': 'net'}
 STAMP = re.compile(r'^(\d{4}-\d\d-\d\d)[ T](\d\d:\d\d:\d\d)')

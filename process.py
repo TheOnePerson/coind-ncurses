@@ -55,7 +55,7 @@ def load_view(state, rpc_queue, refresh=False, addresses=False):
         request = 'listreceivedbyaddress' if addresses else 'listsinceblock'
     elif mode == 'mempool' and (refresh or 'mempool' not in state):
         request = 'getrawmempool'
-    elif mode == 'forks' and (refresh or 'chaintips' not in state):
+    elif mode == 'forks' and (refresh or state['fork_view'].updated is None):
         request = 'getchaintips'
     elif mode == 'block':
         blocks = state['blocks']
@@ -253,9 +253,12 @@ def getpeerinfo(s, state, window, rpc_queue):
 
 def getchaintips(s, state, window, rpc_queue):
     state.get('loading', {}).pop('forks', None)
-    state['chaintips'] = s['getchaintips']
-    state['chaintips_offset'] = 0
+    view = state['fork_view']
+    was_open = view.detail is not None
+    view.receive(s['getchaintips'])
     if state['mode'] == 'forks':
+        if was_open and view.detail is None:
+            state['rpc_error'] = 'Selected tip no longer in this list.'
         forks.draw_window(state, window, rpc_queue)
 
 def getwalletinfo(s, state, window, rpc_queue):
@@ -680,6 +683,7 @@ def connection(event, state, window, rpc_queue):
         state['blocks']['loaded'] = 1
         state['diagnostics_pending'] = False
         state['peer_view'].pending = False
+        state['fork_view'].pending.clear()
     if changed:
         state['next_diagnostics'] = 0
         if window is not None:
@@ -719,6 +723,9 @@ def queue(state, window, interface_queue, rpc_queue=None):
         elif 'getnewaddress' in s: getnewaddress(s, state, window, rpc_queue)
         elif 'importaddress' in s: importaddress(s, state, window, rpc_queue)
         elif 'getchaintips' in s: getchaintips(s, state, window, rpc_queue)
+        elif 'fork_detail' in s:
+            if state['fork_view'].receive_detail(s) and state['mode'] == 'forks':
+                forks.draw_window(state, window, rpc_queue)
         elif 'listsinceblock' in s: listsinceblock(s, state, window, rpc_queue)
         elif 'listreceivedbyaddress' in s: listreceivedbyaddress(s, state, window, rpc_queue)
         elif 'lastblocktime' in s: lastblocktime(s, state, window)

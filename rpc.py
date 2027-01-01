@@ -374,6 +374,13 @@ def handle_request(rpc, interface_queue, s, core_version, blockcount, wallet_cac
         interface_queue.put({'consolecommand': command, 'consoleresponse': result})
     elif 'getbestblockhash' in s:
         getblock(rpc, interface_queue, rpc.getbestblockhash(), queried='getbestblockhash')
+    elif 'fork_detail' in s:
+        # A side branch may have headers only. Keep these out of the height-indexed block cache.
+        header = _optional(rpc.getblockheader, s['fork_detail'])
+        point = s.get('fork_point')
+        common = _optional(rpc.getblockhash, point) if point is not None else None
+        interface_queue.put(dict(s, header=header if isinstance(header, dict) else None,
+                                 common_hash=common))
     elif 'getblockhash' in s or 'getblock' in s:
         method = 'getblockhash' if 'getblockhash' in s else 'getblock'
         getblock(rpc, interface_queue, s[method], queried=method, focus_txid=s.get('focus_txid'))

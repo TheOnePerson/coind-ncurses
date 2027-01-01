@@ -6,27 +6,22 @@ import time
 import footer
 import global_mod as g
 import peer_info
-from console import _wrap_line
+from list_view import LIST_HEADER, ListView, header
 
 
 REFRESH_SECONDS = 10
-LIST_HEADER = 4
-DETAIL_HEADER = 2
 FILTERS = ('All', 'IPv4', 'IPv6', 'Tor', 'Inbound', 'Outbound')
 SORTS = ('ID', 'Network', 'Duration', 'Ping', 'Recv', 'Sent')
 SORT_FIELDS = {'ID': 'id', 'Duration': 'conntime', 'Ping': 'pingtime',
                'Recv': 'bytesrecv', 'Sent': 'bytessent'}
 
 
-class PeerView:
+class PeerView(ListView):
     def __init__(self):
+        super().__init__()
         self.peers = []
-        self.rows = []
-        self.cursor = self.offset = 0
         self.filter = 'All'
         self.sort = 'ID'
-        self.detail = None
-        self.detail_top = 0
         self.disconnected_at = None
         self.updated = None
         self.error = None
@@ -44,18 +39,11 @@ class PeerView:
         return value is None, value, peer.get('id') or 0
 
     def rebuild(self, filtering=False):
-        previous = peer_info.identity(self.rows[self.cursor]) if self.rows else None
         rows = self.peers
         if self.filter != 'All':
             category = peer_info.direction if self.filter in ('Inbound', 'Outbound') else peer_info.network
             rows = [peer for peer in rows if category(peer) == self.filter]
-        self.rows = sorted(rows, key=self._order)
-        # Preserve both the connection and its position on screen where possible.
-        fallback = 0 if filtering else min(self.cursor, max(0, len(self.rows) - 1))
-        target = next((i for i, peer in enumerate(self.rows)
-                       if peer_info.identity(peer) == previous), fallback)
-        self.offset = max(0, self.offset + target - self.cursor)
-        self.cursor = target
+        self.replace_rows(sorted(rows, key=self._order), peer_info.identity, filtering)
 
     def receive(self, peers, error=None):
         self.pending = False
@@ -103,23 +91,9 @@ class PeerView:
             self.detail_top = 0
             self.disconnected_at = None
 
-    def move(self, key):
-        detail = self.detail is not None
-        height = g.y - 1 - (DETAIL_HEADER if detail else LIST_HEADER)
-        position = self.detail_top if detail else self.cursor
-        if key == curses.KEY_HOME:
-            target = 0
-        elif key == curses.KEY_END:
-            target = len(_detail_lines(self.detail, time.time())) if detail else len(self.rows) - 1
-        else:
-            step = height if key in (curses.KEY_PPAGE, curses.KEY_NPAGE) else 1
-            target = position + (-step if key in (curses.KEY_UP, curses.KEY_PPAGE) else step)
-        if detail:
-            self.detail_top = max(0, target)
-        elif self.rows:
-            self.cursor = max(0, min(target, len(self.rows) - 1))
-            if key in (curses.KEY_PPAGE, curses.KEY_NPAGE):
-                self.offset += self.cursor - position
+    def close_detail(self):
+        super().close_detail()
+        self.disconnected_at = None
 
 
 def refresh(state, rpc_queue):
@@ -137,24 +111,7 @@ def tick(state, window, rpc_queue):
 
 
 def handle_key(key, state, window, rpc_queue):
-    view = state['peer_view']
-    if key in (curses.KEY_UP, curses.KEY_DOWN, curses.KEY_HOME, curses.KEY_END,
-               curses.KEY_PPAGE, curses.KEY_NPAGE):
-        view.move(key)
-    elif view.detail is not None:
-        if key == 27:
-            view.detail = view.disconnected_at = None
-        elif key in (ord('j'), ord('J'), ord('k'), ord('K')):
-            view.open_detail(-1 if key in (ord('j'), ord('J')) else 1)
-        else:
-            return False
-    elif key in (curses.KEY_ENTER, 10, 13):
-        view.open_detail()
-    elif key in (ord('i'), ord('I')):
-        view.cycle_filter()
-    elif key in (ord('s'), ord('S')):
-        view.cycle_sort()
-    else:
+    if not state['peer_view'].handle_key(key):
         return False
     draw_window(state, window, rpc_queue)
     return True
@@ -214,22 +171,6 @@ def _row(win, y, layout, fields=None):
         x += width + gap
 
 
-def _header(win, y, text, hint, style=0, hint_style=curses.A_BOLD):
-    if hint:
-        g.addstr_rjust(win, y, hint, hint_style, 1)
-    space = g.x - len(hint) - 3
-    if len(text) > space:
-        text = text.replace('   ', ' ').replace(': ', ':')
-    win.addstr(y, 1, text[:space], style)
-
-
-def _markers(win, first, top, count):
-    if top:
-        win.addstr(first, 1, '^')
-    if top + g.y - first - 1 < count:
-        win.addstr(g.y - 2, 1, 'v')
-
-
 def _draw_list(win, view, now, status):
     yellow = curses.A_BOLD | curses.color_pair(5)
     count = len(view.rows)
@@ -237,14 +178,14 @@ def _draw_list(win, view, now, status):
     directions = Counter(map(peer_info.direction, view.rows))
     title = 'Connected peers: %s   In: %d   Out: %d   %s' % (
         total, directions['Inbound'], directions['Outbound'], status)
-    _header(win, 0, title, '(P: refresh)', curses.A_BOLD)
+    header(win, 0, title, '(P: refresh)', curses.A_BOLD)
     nets = Counter(map(peer_info.network, view.rows))
     summary = '   '.join('%s: %d' % (name, nets[name]) for name in peer_info.NETWORKS
                          if nets[name] or name in ('IPv4', 'IPv6', 'Tor'))
-    _header(win, 1, summary, '(I: filter, S: sort)', hint_style=yellow)
+    header(win, 1, summary, '(I: filter, S: sort)', hint_style=yellow)
     order = {'Duration': ' desc', 'Ping': ' asc', 'Recv': ' desc', 'Sent': ' desc'}
     options = 'Filter: %s  Sort: %s%s' % (view.filter, view.sort, order.get(view.sort, ''))
-    _header(win, 2, options, '(Up/Dn PgUp/PgDn Home/End, Enter: view)', hint_style=yellow)
+    header(win, 2, options, '(Up/Dn PgUp/PgDn Home/End, Enter: view)', hint_style=yellow)
     layout = _layout(view.rows, view.sort, now)
     _row(win, LIST_HEADER - 1, layout)
     if not count:
@@ -254,56 +195,18 @@ def _draw_list(win, view, now, status):
             text = 'No matching peers.' if view.peers else 'No connected peers.'
         win.addstr(LIST_HEADER, 3, text)
         return
-    height = g.y - LIST_HEADER - 1
-    view.offset = max(0, view.cursor - height + 1, min(view.offset, view.cursor, count - height))
-    for index in range(view.offset, min(count, view.offset + height)):
-        y = LIST_HEADER + index - view.offset
-        if index == view.cursor:
-            win.addstr(y, 2, '>', curses.A_REVERSE | curses.A_BOLD)
-        _row(win, y, layout, peer_info.columns(view.rows[index], now))
-    _markers(win, LIST_HEADER, view.offset, count)
-
-
-def _detail_lines(peer, now):
-    lines = []
-    for label, value in peer_info.details(peer, now):
-        if value is None:
-            if lines:
-                lines.append(('', False))
-            lines.append((label, True))
-        elif label == 'Address' and len(value) > g.x - 22:
-            # Keep even a full onion address with port copyable at 79 columns.
-            lines.append((label, False))
-            lines.extend(('  ' + part, False) for part in _wrap_line(value, g.x - 6))
-        else:
-            for part in _wrap_line(str(value), g.x - 22):
-                lines.append(('%-18s%s' % (label, part), False))
-                label = ''
-    # Avoid scrolling solely for the blank separators between sections.
-    height = g.y - DETAIL_HEADER - 1
-    if len(lines) > height:
-        compact = [line for line in lines if line[0]]
-        if len(compact) <= height:
-            return compact
-    return lines
+    for y, peer in view.visible_rows(win):
+        _row(win, y, layout, peer_info.columns(peer, now))
 
 
 def _draw_detail(win, view, now, status):
     title = 'Peer #%s' % view.detail.get('id', '-')
-    _header(win, 0, title, '(J/K: prev/next, P: refresh, Esc: back)', curses.A_BOLD)
+    header(win, 0, title, '(J/K: prev/next, P: refresh, Esc: back)', curses.A_BOLD)
     if view.disconnected_at is not None:
         win.addstr(0, len(title) + 4, 'Disconnected', curses.A_BOLD | curses.color_pair(3))
         now = view.disconnected_at
         status = 'Last snapshot: ' + time.strftime('%H:%M:%S', time.localtime(now))
-    lines = _detail_lines(view.detail, now)
-    height = g.y - DETAIL_HEADER - 1
-    hint = '(Up/Down PgUp/PgDn Home/End)' if len(lines) > height else ''
-    _header(win, 1, status, hint, hint_style=curses.A_BOLD | curses.color_pair(5))
-    view.detail_top = max(0, min(view.detail_top, len(lines) - height))
-    for y, (text, heading) in enumerate(lines[view.detail_top:view.detail_top + height], DETAIL_HEADER):
-        if text:
-            win.addstr(y, 3, text, curses.A_BOLD | curses.color_pair(2) if heading else 0)
-    _markers(win, DETAIL_HEADER, view.detail_top, len(lines))
+    view.draw_fields(win, status, peer_info.details(view.detail, now))
 
 
 def draw_window(state, window, rpc_queue=None):
